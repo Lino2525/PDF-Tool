@@ -83,6 +83,11 @@ export function initUI(app) {
     lsSet('mig2', true);
     lsSet('slots', slots);
   }
+  if (!lsGet('mig7', false)) {
+    slots.forEach((s) => { if (s.type === 'cover') { s.magnet = false; delete s.tol; } });
+    lsSet('mig7', true);
+    lsSet('slots', slots);
+  }
   if (!lsGet('mig6', false)) {
     const old = slots.filter((s) => s.type === 'cover');
     slots = slots.filter((s) => s.type !== 'cover');
@@ -194,7 +199,7 @@ export function initUI(app) {
     if (s.type === 'area') return svg(s.mode === 'lasso' ? 'arealasso' : 'area', 'class="ic"');
     if (s.type === 'cover') {
       const sw = Math.max(2, Math.min(7, pt2mm(s.w || 14) / 2.5 + 2));
-      return `${svg('cover', 'class="ic"')}${s.magnet ? '<span class="mag">🧲</span>' : ''}<svg class="sw" viewBox="0 0 30 8"><line x1="4" y1="4" x2="26" y2="4" stroke="${s.c || '#ffffff'}" stroke-width="${sw}" stroke-linecap="round"/><line x1="4" y1="4" x2="26" y2="4" stroke="#888" stroke-width="${sw + 1}" stroke-linecap="round" stroke-opacity="0.35"/></svg><span class="wl">${fmtMm(pt2mm(s.w || 14))}</span>`;
+      return `${svg('cover', 'class="ic"')}<svg class="sw" viewBox="0 0 30 8"><line x1="4" y1="4" x2="26" y2="4" stroke="${s.c || '#ffffff'}" stroke-width="${sw}" stroke-linecap="round"/><line x1="4" y1="4" x2="26" y2="4" stroke="#888" stroke-width="${sw + 1}" stroke-linecap="round" stroke-opacity="0.35"/></svg><span class="wl">${fmtMm(pt2mm(s.w || 14))}</span>`;
     }
     return svg(s.type, 'class="ic"');
   }
@@ -359,15 +364,11 @@ export function initUI(app) {
           <button class="pipette" data-pick="1" title="Farbe im Plan aufnehmen">${svg('pipette')}<span>Pipette</span></button>
           <span class="swatch" style="background:${s.c || '#ffffff'}"></span><span class="lbl">${(s.c || '#ffffff').toUpperCase()}</span>
           ${s.c && s.c !== '#ffffff' ? '<button class="pipette" data-white="1" title="Zurück auf Weiß">Weiß</button>' : ''}
-          <button class="magnet${s.magnet ? ' on' : ''}" data-mag="1" title="Nur die aufgenommene Farbe entfernen">🧲 <span>${s.magnet ? 'Magnet an' : 'Magnet aus'}</span></button>
         </div>
         <div class="pt small">Pinselbreite</div>
         <div class="row"><input id="cW" type="range" min="0" max="1000" step="1" value="${toSl(mm, s)}"><span id="cWv" class="val">${fmtMm(mm)} mm</span></div>
         <div class="row chips">${[2, 5, 10, 15, 20, 30].map((v) => `<button class="chip${Math.abs(mm - v) < 0.01 ? ' on' : ''}" data-cw="${v}">${v}</button>`).join('')}</div>
-        <div class="row${s.magnet ? '' : ' dim'}"><span class="lbl">Toleranz</span><input id="cT" type="range" min="10" max="140" value="${s.tol || 48}"><span id="cTv" class="lbl">${s.tol || 48}</span></div>
-        <div class="hint">${s.magnet
-          ? 'Magnet an: Überstreichen entfernt nur Linien und Text in der aufgenommenen Farbe – alles andere bleibt (auch im Export als Vektor).'
-          : 'Wie ein Stift über die Stellen wischen, die verschwinden sollen. Die Fläche wird mit der aufgenommenen Farbe abgedeckt (Standard: Weiß). Eingefügte Bereiche bekommen ein echtes Loch, eigene Striche werden abgeschnitten. Was du danach zeichnest, liegt darüber.'}</div>`;
+        <div class="hint">Wie ein Stift über die Stellen wischen, die verschwinden sollen. Die Fläche wird mit der aufgenommenen Farbe abgedeckt (Standard: Weiß). Eingefügte Bereiche bekommen ein echtes Loch, eigene Striche werden abgeschnitten. Was du danach zeichnest, liegt darüber.</div>`;
     }
     if (s.type === 'area') {
       html += `<div class="row seg"><button data-am="rect" class="${s.mode !== 'lasso' ? 'on' : ''}">Rechteck</button><button data-am="lasso" class="${s.mode === 'lasso' ? 'on' : ''}">Freihand (Lasso)</button></div>
@@ -417,21 +418,13 @@ export function initUI(app) {
     const pk = el.querySelector('[data-pick]');
     if (pk) pk.onclick = () => {
       closePopovers();
-      app.startPick((hex) => { s.c = hex; saveSlots(); refresh(); toast(`Farbe ${hex.toUpperCase()} aufgenommen${s.magnet ? ' – Magnet entfernt nur diese Farbe' : ''}`, 2500); });
+      app.startPick((hex) => { s.c = hex; saveSlots(); refresh(); toast(`Abdeckfarbe ${hex.toUpperCase()} aufgenommen`, 2500); });
     };
     const wh = el.querySelector('[data-white]');
-    if (wh) wh.onclick = () => { s.c = '#ffffff'; if (s.magnet) s.magnet = false; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); };
-    const mg = el.querySelector('[data-mag]');
-    if (mg) mg.onclick = () => {
-      s.magnet = !s.magnet;
-      if (s.magnet && (!s.c || s.c === '#ffffff')) toast('Tipp: Erst mit der Pipette die Farbe aufnehmen, die entfernt werden soll', 3500);
-      saveSlots(); refresh(); openSlotEditor(s, anchorFor(s));
-    };
+    if (wh) wh.onclick = () => { s.c = '#ffffff'; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); };
     const cW = el.querySelector('#cW');
     if (cW) cW.oninput = () => { s.w = mm2pt(toMm(+cW.value, s)); el.querySelector('#cWv').textContent = fmtMm(pt2mm(s.w)) + ' mm'; saveSlots(); syncWidthUI(); renderSlotsSoon(); };
     el.querySelectorAll('[data-cw]').forEach((b) => (b.onclick = () => { s.w = mm2pt(+b.dataset.cw); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
-    const cT = el.querySelector('#cT');
-    if (cT) cT.oninput = () => { s.tol = +cT.value; el.querySelector('#cTv').textContent = cT.value; saveSlots(); };
     el.querySelectorAll('[data-am]').forEach((b) => (b.onclick = () => { s.mode = b.dataset.am; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
     const sb = el.querySelector('[data-scale]');
     if (sb) sb.onclick = () => { closePopovers(); app.openScaleDialog(); };
@@ -523,6 +516,7 @@ export function initUI(app) {
       </div>
       <div class="sep"></div>
       <div class="list">
+        ${app.hasMagnet() ? '<button data-a="nomag"><span>Magnet-Striche entfernen (macht die Datei wieder schnell)</span></button>' : ''}
         <button data-a="resetbar"><span>Werkzeugleiste zurücksetzen</span></button>
         <button data-a="close" class="danger"><span>Dokument schließen</span></button>
       </div>
@@ -546,6 +540,7 @@ export function initUI(app) {
       if (a === 'rotR') app.rotateView(Math.PI / 2);
       if (a === 'rot0') app.resetRotation();
       if (a === 'fit') app.fitWidth();
+      if (a === 'nomag') { closePopovers(); const n = app.removeMagnets(); toast(`${n} Magnet-Strich${n === 1 ? '' : 'e'} entfernt – Stellen wiederhergestellt (rückgängig möglich)`, 3500); }
       if (a === 'resetbar') {
         closePopovers();
         if (await confirm('Werkzeugleiste auf Standard zurücksetzen?', 'Zurücksetzen', 'Abbrechen')) {

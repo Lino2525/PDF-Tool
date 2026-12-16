@@ -1320,7 +1320,7 @@ function endCover(d) {
   // wieder eingesetzter Plan minimal breiter als die Unterlage -> keine Haarlinien an der Kante
   const capsOver = capsulePolys(pts, r + Math.max(0.35, pxToPage(1)));
   const B = boundsOf(capsOver.flat());
-  const magnet = !!(sl.magnet && sl.c);
+  const magnet = false; // Magnet-Modus entfernt (zu langsam); bestehende Magnet-Striche werden weiter angezeigt
   const target = sl.c || '#ffffff';
   const tol = sl.tol || MAG_TOL;
   const p = d.p;
@@ -1367,6 +1367,46 @@ function endCover(d) {
   }
   S.ann[p] = out;
   changed();
+}
+
+// ---------- Alte Magnet-Striche vollständig entfernen (Stellen wie vorher)
+export const hasMagnet = () => !!S.doc && S.ann.some((l) => l.some((it) => it.t === 'k' && it.excl));
+export function removeMagnets() {
+  if (!hasMagnet()) return 0;
+  pushUndo();
+  let n = 0;
+  const same = (a, b) => a.t === 'k' && a.src === b.src && a.sx === b.sx && a.sy === b.sy && a.sw === b.sw && a.sh === b.sh && a.x === b.x && a.y === b.y && a.s === b.s && (a.rot || 0) === (b.rot || 0);
+  S.ann = S.ann.map((list) => {
+    if (!list.some((it) => it.t === 'k' && it.excl)) return list;
+    const out = list.slice();
+    for (let i = out.length - 1; i >= 0; i--) {
+      const it = out[i];
+      if (!it || !(it.t === 'k' && it.excl)) continue;
+      n++;
+      out.splice(i, 1);
+      if (it.k === 'cover' && !(it.holes && it.unions && it.unions.length > 1)) {
+        // Seiten-Magnet: zugehörige weiße Unterlage direkt davor entfernen
+        const prev = out[i - 1];
+        if (prev && prev.k === 'cover' && prev.t === 's' && !prev.z) { out.splice(i - 1, 1); i--; }
+      } else {
+        // Magnet auf eingefügtem Bereich: das dabei gestanzte Loch wieder schließen
+        const n0 = (it.holes || []).length, len = it.unions && it.unions.length ? it.unions[it.unions.length - 1].length : 0;
+        for (let j = i - 1; j >= 0; j--) {
+          const o = out[j];
+          if (same(o, it) && !o.excl && o.holes && o.holes.length >= n0 + len) {
+            const holes = o.holes.slice(); holes.splice(n0, len);
+            out[j] = { ...o, holes };
+            if (!holes.length) delete out[j].holes;
+            break;
+          }
+        }
+      }
+    }
+    return out;
+  });
+  clearSelection();
+  changed();
+  return n;
 }
 
 // ---------- Pipette: Farbe aus der Darstellung aufnehmen
@@ -2015,7 +2055,7 @@ async function restore() {
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
   addDocument, toggleSideBySide, goToPage, currentPage,
-  rotateSelection, startPick,
+  rotateSelection, startPick, hasMagnet, removeMagnets,
   copyArea, duplicateArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
   cancelMeasure: () => { S.mPending = null; invalidate('live'); }, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,
