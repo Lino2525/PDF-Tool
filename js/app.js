@@ -1,7 +1,7 @@
 // PDF-Tool – Hauptlogik: Zustand, Ansicht, Rendering, Eingabe
 import { openPdf, getAttachments, renderToCanvas, renderInto, releaseCanvas } from './pdfview.js';
 import {
-  mul, inv, apply, translate, dist, simplify, recognize, pointInPoly, mm2pt, pt2mm, PT_PER_MM, round3,
+  mul, inv, apply, translate, dist, simplify, boundsOf, recognize, pointInPoly, mm2pt, pt2mm, PT_PER_MM, round3,
 } from './geom.js';
 import {
   strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, clipItemToPoly, serialize,
@@ -651,8 +651,7 @@ function tapSelect(dx, dy) {
 }
 
 function selectInPolygon(poly) {
-  const xs = poly.filter((_, i) => i % 2 === 0), ys = poly.filter((_, i) => i % 2 === 1);
-  const R = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  const R = boundsOf(poly);
   const refs = [];
   S.doc.pages.forEach((pg, p) => {
     if (pg.ox > R[2] || pg.ox + pg.w < R[0] || pg.oy > R[3] || pg.oy + pg.h < R[1]) return;
@@ -1383,8 +1382,7 @@ function moveArea(sx, sy) {
   if (d.poly) {
     const n = d.poly.length;
     if (dist(d.poly[n - 2], d.poly[n - 1], lx, ly) > pxToPage(2)) d.poly.push(lx, ly);
-    const xs = d.poly.filter((_, i) => i % 2 === 0), ys = d.poly.filter((_, i) => i % 2 === 1);
-    d.r = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    d.r = boundsOf(d.poly);
     return;
   }
   d.r = [Math.min(d.x0, lx), Math.min(d.y0, ly), Math.max(d.x0, lx), Math.max(d.y0, ly)];

@@ -158,7 +158,8 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
       ops.push(filled ? fillAndStroke() : stroke(), popGraphicsState());
     }
     ops.push(popGraphicsState());
-    page.pushOperators(...ops);
+    // In Paketen übergeben: Safari begrenzt die Anzahl der Argumente pro Funktionsaufruf
+    for (let k = 0; k < ops.length; k += 2000) page.pushOperators(...ops.slice(k, k + 2000));
   }
 
   if (editableJson) {

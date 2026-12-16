@@ -346,3 +346,13 @@ export function rectIntersect(a, b) {
 }
 
 export const round3 = (v) => Math.round(v * 1000) / 1000;
+
+// Begrenzungsrahmen eines flachen Punkt-Arrays ohne Spread (sicher für sehr viele Punkte)
+export function boundsOf(pts) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < pts.length; i += 2) {
+    const x = pts[i], y = pts[i + 1];
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  return [x0, y0, x1, y1];
+}

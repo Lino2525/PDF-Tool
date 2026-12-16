@@ -9,7 +9,7 @@
 //  Striche mit p:1 = gerader Linienzug, z:1 = geschlossen; f/fa = Füllfarbe/Deckkraft
 // w = Linienbreite in pt, c = Farbe '#rrggbb', k = 'solid'|'dash'|'dashdot'|'marker'
 
-import { mm2pt, arcPoints, distToSeg, dist, clipPolyline, round3, pointInPoly } from './geom.js';
+import { mm2pt, arcPoints, distToSeg, dist, clipPolyline, round3, pointInPoly, boundsOf } from './geom.js';
 
 const K = 0.5522847498307936;
 
@@ -99,7 +99,7 @@ export function textWidth(str, fs) {
 export function textLines(it) { return String(it.text || '').split('\n'); }
 export function textBoxLocal(it) {
   const lines = textLines(it);
-  return [Math.max(1, ...lines.map((l) => textWidth(l, it.fs))), lines.length * it.fs * TEXT_LH];
+  return [lines.reduce((m, l) => Math.max(m, textWidth(l, it.fs)), 1), lines.length * it.fs * TEXT_LH];
 }
 function textCorners(it) {
   const [w, h] = textBoxLocal(it);
@@ -477,8 +477,8 @@ function densify(p, step) {
 // Eingefügter Ausschnitt innerhalb einer Kopierfläche: Umriss als weiteren Beschnitt anhängen
 function clipNested(it, outline) {
   const D = bbox(it);
-  const xs = outline.filter((_, i) => i % 2 === 0), ys = outline.filter((_, i) => i % 2 === 1);
-  if (D[2] < Math.min(...xs) || D[0] > Math.max(...xs) || D[3] < Math.min(...ys) || D[1] > Math.max(...ys)) return [];
+  const O = boundsOf(outline);
+  if (D[2] < O[0] || D[0] > O[2] || D[3] < O[1] || D[1] > O[3]) return [];
   const src = [];
   for (let i = 0; i < outline.length; i += 2) src.push(...destToClip(it, outline[i], outline[i + 1]));
   return [{ ...it, polys: [...(it.polys || []), src.map(round3)] }];
@@ -486,8 +486,7 @@ function clipNested(it, outline) {
 
 // Schneidet Objekt auf eine Freihand-Fläche (Polygon, flaches Array) zu.
 export function clipItemToPoly(it, poly, segLen) {
-  const xs = poly.filter((_, i) => i % 2 === 0), ys = poly.filter((_, i) => i % 2 === 1);
-  const R = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  const R = boundsOf(poly);
   if (it.t === 'k') return clipNested(it, poly);
   const b = bbox(it);
   if (it.t === 'x' || it.t === 'm' || it.t === 'i') return pointInPoly((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, poly) ? [it] : [];
