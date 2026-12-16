@@ -5,9 +5,11 @@ import {
   PDFDocument, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject,
   setLineWidth, setLineCap, setLineJoin, setDashPattern, setStrokingRgbColor, moveTo, lineTo,
   appendBezierCurve, closePath, stroke, setGraphicsState, LineCapStyle, LineJoinStyle,
-  fillAndStroke, fill, clip, endPath, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
+  fillAndStroke, fill, clip, clipEvenOdd, endPath, setFillingRgbColor,
+  decodePDFRawStream, PDFRawStream, PDFArray, PDFStream, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
 } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
-import { inv, mul, apply, translate } from './geom.js';
+import { inv, mul, apply, translate, simplify } from './geom.js';
+import { tokenizeOps, filterOps } from './contentfilter.js';
 import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom, clipToDest } from './items.js';
 
 export const ATTACH_ORIGINAL = 'pdftool-original.pdf';
@@ -19,8 +21,28 @@ function hexToRgb(hex) {
 }
 
 const r4 = (v) => Math.round(v * 10000) / 10000;
+const r2 = (v) => Math.round(v * 100) / 100; // 0,01 pt = 0,0035 mm – für Pfadkoordinaten völlig ausreichend
 
-export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
+// Wie itemCommands, aber Kurvenstücke, die praktisch gerade sind (Abweichung < 0,03 pt),
+// werden als Linie geschrieben – gleiche Optik, deutlich weniger Daten und schnellere Anzeige.
+function compactCommands(it) {
+  const cmds = itemCommands(it);
+  if (!(it.t === 's' && !it.p && !it.z)) return cmds;
+  const out = [];
+  let cx = 0, cy = 0;
+  for (const c of cmds) {
+    if (c[0] === 'C') {
+      // aus quadratisch erzeugter Kurve den Kontrollpunkt zurückrechnen: Q = A + 1.5*(C1 - A)
+      const qx = cx + 1.5 * (c[1] - cx), qy = cy + 1.5 * (c[2] - cy);
+      const dev = Math.hypot(qx - (cx + c[5]) / 2, qy - (cy + c[6]) / 2) / 2;
+      out.push(dev < 0.03 ? ['L', c[5], c[6]] : c);
+      cx = c[5]; cy = c[6];
+    } else { out.push(c); if (c[0] !== 'Z') { cx = c[1]; cy = c[2]; } }
+  }
+  return out;
+}
+
+export async function exportPdf({ bytes, pages, ann, editableJson, getImage, pageList }) {
   const out = await PDFDocument.load(bytes, { updateMetadata: false, ignoreEncryption: true });
   if (out.isEncrypted) throw new Error('Diese PDF ist verschlüsselt und kann nicht verändert werden.');
   const needsClips = ann.some((list) => list && list.some((it) => it.t === 'k'));
@@ -28,6 +50,49 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
   const opages = out.getPages();
   const hasText = ann.some((list) => list && list.some((it) => it.t === 'x' || it.t === 'm'));
   const imgCache = new Map();
+  const pageEmbeds = new Map(); // Fallback: Quellseite -> eingebettete ganze Seite
+  // Für Ausschnitte: Inhalt + Ressourcen der Quellseiten (vor allen Änderungen gesichert)
+  const srcInfo = new Map();
+  const getSrcInfo = (i) => {
+    if (srcInfo.has(i)) return srcInfo.get(i);
+    let info = null;
+    try {
+      const sp = src.getPage(i);
+      const c = sp.node.Contents();
+      const streams = [];
+      if (c instanceof PDFArray) for (let k = 0; k < c.size(); k++) streams.push(src.context.lookup(c.get(k)));
+      else if (c) streams.push(c);
+      let text = '';
+      for (const st of streams) {
+        const bytes = st instanceof PDFRawStream ? decodePDFRawStream(st).decode() : st.getContents();
+        for (let k = 0; k < bytes.length; k += 8192) text += String.fromCharCode.apply(null, bytes.subarray(k, k + 8192));
+        text += '\n';
+      }
+      const res = out.getPage(i).node.Resources();
+      info = { text, ops: tokenizeOps(text), res: res ? res.clone(out.context) : out.context.obj({}) };
+    } catch (err) { console.warn('Ausschnitt-Filter nicht möglich, nutze ganze Seite', err); info = null; }
+    srcInfo.set(i, info);
+    return info;
+  };
+  const formCache = new Map();
+  const clipForm = (it) => {
+    const info = getSrcInfo(it.src);
+    if (!info) return null;
+    // Bereich des Ausschnitts im Benutzerraum der Quellseite (etwas großzügiger)
+    const iv = inv(pages[it.src].vt);
+    const cs = [[it.sx, it.sy], [it.sx + it.sw, it.sy], [it.sx + it.sw, it.sy + it.sh], [it.sx, it.sy + it.sh]].map(([x, y]) => apply(iv, x, y));
+    const xs = cs.map((p) => p[0]), ys = cs.map((p) => p[1]);
+    const R = [Math.min(...xs) - 1, Math.min(...ys) - 1, Math.max(...xs) + 1, Math.max(...ys) + 1].map(r4);
+    const key = `${it.src}|${R.join(',')}`;
+    if (formCache.has(key)) return formCache.get(key);
+    const body = filterOps(info.text, info.ops, R);
+    const bytes = new Uint8Array(body.length);
+    for (let k = 0; k < body.length; k++) bytes[k] = body.charCodeAt(k) & 255;
+    const stream = out.context.flateStream(bytes, { Type: 'XObject', Subtype: 'Form', BBox: R, Resources: info.res });
+    const ref = out.context.register(stream);
+    formCache.set(key, ref);
+    return ref;
+  };
   const font = hasText ? await out.embedFont(StandardFonts.Helvetica) : null;
   const encCache = new Map();
   const encodable = (ch) => {
@@ -54,24 +119,47 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
       return gsCache.get(key);
     };
     let fontName = null;
+    const clipNames = new Map(); // Quellseite -> XObject-Name auf dieser Seite
     const ops = [pushGraphicsState(), concatTransformationMatrix(...inv(pages[i].vt).map(r4))];
 
-    for (const it of items) {
+    // Abdeckflächen liegen immer direkt über dem Original-Plan, unter allen eigenen Zeichnungen
+    const ordered = [...items.filter((it) => it.k === 'cover'), ...items.filter((it) => it.k !== 'cover')];
+    for (const it of ordered) {
       if (it.t === 'k') {
         const sp = pages[it.src];
-        // Quellrechteck in PDF-Benutzerkoordinaten der Quellseite
-        const iv = inv(sp.vt);
-        const c = [apply(iv, it.sx, it.sy), apply(iv, it.sx + it.sw, it.sy + it.sh)];
-        const bb = {
-          left: Math.min(c[0][0], c[1][0]), right: Math.max(c[0][0], c[1][0]),
-          bottom: Math.min(c[0][1], c[1][1]), top: Math.max(c[0][1], c[1][1]),
-        };
-        const emb = await out.embedPage(src.getPage(it.src), bb, [1, 0, 0, 1, 0, 0]);
-        const name = page.node.newXObject('PdfToolClip', emb.ref);
+        // Nur der Inhalt im Ausschnitt wird übernommen (schnelle Anzeige, kleine Datei).
+        // Fallback: ganze Quellseite einmal einbetten und wiederverwenden.
+        const formRef = clipForm(it);
+        let name;
+        if (formRef) {
+          name = clipNames.get(formRef);
+          if (!name) { name = page.node.newXObject('PdfToolClip', formRef); clipNames.set(formRef, name); }
+        } else {
+          let emb = pageEmbeds.get(it.src);
+          if (!emb) { emb = await out.embedPage(src.getPage(it.src), undefined, [1, 0, 0, 1, 0, 0]); pageEmbeds.set(it.src, emb); }
+          name = clipNames.get(emb);
+          if (!name) { name = page.node.newXObject('PdfToolSrc', emb.ref); clipNames.set(emb, name); }
+        }
         // Quell-Benutzerraum -> Quell-Seitenraum -> Ziel-Seitenraum
         const rc = Math.cos(it.rot || 0), rn = Math.sin(it.rot || 0);
         const M = mul(mul(translate(it.x, it.y), mul([rc, rn, -rn, rc, 0, 0], [it.s, 0, 0, it.s, 0, 0])), mul(translate(-it.sx, -it.sy), sp.vt));
         ops.push(pushGraphicsState());
+        // Rechteck des Ausschnitts
+        const corners = [[it.sx, it.sy], [it.sx + it.sw, it.sy], [it.sx + it.sw, it.sy + it.sh], [it.sx, it.sy + it.sh]].map(([x, y]) => clipToDest(it, x, y).map(r4));
+        corners.forEach(([X, Y], k) => ops.push(k ? lineTo(X, Y) : moveTo(X, Y)));
+        ops.push(closePath(), clip(), endPath());
+        // Abgedeckte Stellen als echte Löcher (gerade/ungerade-Regel: Rechteck + Loch)
+        for (const hole of it.holes || []) {
+          const hp = [];
+          for (let k = 0; k < hole.length; k += 2) hp.push(clipToDest(it, hole[k], hole[k + 1]).map(r4));
+          // äußerer Rahmen deutlich größer als Ausschnitt und Loch (verhindert Haarlinien an gemeinsamen Kanten)
+          const all = [...corners, ...hp];
+          const X0 = Math.min(...all.map((q) => q[0])) - 20, Y0 = Math.min(...all.map((q) => q[1])) - 20;
+          const X1 = Math.max(...all.map((q) => q[0])) + 20, Y1 = Math.max(...all.map((q) => q[1])) + 20;
+          ops.push(moveTo(X0, Y0), lineTo(X1, Y0), lineTo(X1, Y1), lineTo(X0, Y1), closePath());
+          hp.forEach(([X, Y], k) => ops.push(k ? lineTo(X, Y) : moveTo(X, Y)));
+          ops.push(closePath(), clipEvenOdd(), endPath());
+        }
         for (const poly of it.polys || []) {
           // Freihand-Fläche als Beschneidungspfad (in Ziel-Seitenkoordinaten)
           for (let k = 0; k < poly.length; k += 2) {
@@ -135,6 +223,7 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
         ops.push(endText(), popGraphicsState());
         continue;
       }
+      const cover = it.k === 'cover';
       const filled = it.f && canFill(it);
       const fa = it.fa == null ? 1 : it.fa;
       const CA = it.k === 'marker' ? MARKER_ALPHA : 1;
@@ -149,17 +238,25 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
       );
       const dash = dashFor(it.k, it.w);
       if (dash) ops.push(setDashPattern(dash.map(r4), 0));
-      for (const c of itemCommands(it)) {
-        if (c[0] === 'M') ops.push(moveTo(r4(c[1]), r4(c[2])));
-        else if (c[0] === 'L') ops.push(lineTo(r4(c[1]), r4(c[2])));
-        else if (c[0] === 'C') ops.push(appendBezierCurve(...c.slice(1).map(r4)));
+      // Freihandstriche: unsichtbar feine Zwischenpunkte entfernen (Toleranz 0,04 pt ≈ 0,014 mm)
+      const geo = it.t === 's' && !it.p && !it.z && it.pts.length > 8 ? { ...it, pts: simplify(it.pts, 0.04) } : it;
+      for (const c of compactCommands(geo)) {
+        if (c[0] === 'M') ops.push(moveTo(r2(c[1]), r2(c[2])));
+        else if (c[0] === 'L') ops.push(lineTo(r2(c[1]), r2(c[2])));
+        else if (c[0] === 'C') ops.push(appendBezierCurve(...c.slice(1).map(r2)));
         else if (c[0] === 'Z') ops.push(closePath());
       }
-      ops.push(filled ? fillAndStroke() : stroke(), popGraphicsState());
+      ops.push(cover ? fill() : filled ? fillAndStroke() : stroke(), popGraphicsState());
     }
     ops.push(popGraphicsState());
     // In Paketen übergeben: Safari begrenzt die Anzahl der Argumente pro Funktionsaufruf
     for (let k = 0; k < ops.length; k += 2000) page.pushOperators(...ops.slice(k, k + 2000));
+  }
+
+  // Nur ausgewählte Seiten behalten
+  if (pageList && pageList.length) {
+    const keep = new Set(pageList);
+    for (let i = opages.length - 1; i >= 0; i--) if (!keep.has(i)) out.removePage(i);
   }
 
   if (editableJson) {

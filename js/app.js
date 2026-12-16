@@ -4,7 +4,7 @@ import {
   mul, inv, apply, translate, dist, simplify, boundsOf, recognize, pointInPoly, mm2pt, pt2mm, PT_PER_MM, round3,
 } from './geom.js';
 import {
-  strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, clipItemToPoly, serialize,
+  strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, clipItemToPoly, cutItemByPoly, serialize,
 } from './items.js';
 import { exportPdf, blankPdf, mergeInto, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js';
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
@@ -372,9 +372,13 @@ function drawInk() {
     x.save();
     x.beginPath(); x.rect(0, 0, pg.w, pg.h); x.clip();
     if (S.settings.grid) drawGrid(x, p);
-    for (const it of S.ann[p]) {
-      if (skip && skip.has(it)) continue;
-      if (it.t === 'k') drawClip(x, it); else strokeItem(x, it, minW);
+    // Abdeckflächen zuerst (direkt über dem Plan, unter allen eigenen Zeichnungen)
+    for (const pass of [true, false]) {
+      for (const it of S.ann[p]) {
+        if ((it.k === 'cover') !== pass) continue;
+        if (skip && skip.has(it)) continue;
+        if (it.t === 'k') drawClip(x, it); else strokeItem(x, it, minW);
+      }
     }
     x.restore();
   }
@@ -559,6 +563,12 @@ function drawLive() {
     strokeItem(x, it, minW);
     x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
     label(x, drag.sx, drag.sy, measureGeom(it).str);
+  } else if (drag.type === 'cover') {
+    x.setTransform(...pageMatrix(drag.p));
+    const P = drag.poly;
+    x.beginPath(); for (let k = 0; k < P.length; k += 2) k ? x.lineTo(P[k], P[k + 1]) : x.moveTo(P[k], P[k + 1]); x.closePath();
+    x.fillStyle = drag.slot.c && drag.slot.c !== '#ffffff' ? drag.slot.c : 'rgba(255,255,255,0.92)'; x.fill();
+    x.setLineDash([5 / S.view.s, 4 / S.view.s]); x.lineWidth = 1.3 / S.view.s; x.strokeStyle = '#e8710a'; x.stroke();
   } else if (drag.type === 'lasso') {
     x.setTransform(...mul([S.dpr, 0, 0, S.dpr, 0, 0], S.V));
     x.beginPath();
@@ -790,7 +800,15 @@ function areaClipboard() {
   if (poly) base.polys = [poly.map(round3)];
   const items = [base];
   const seg = pxToPage(1.5);
-  for (const it of S.ann[p]) items.push(...(poly ? clipItemToPoly(it, poly, seg) : clipItemToRect(it, R, seg)));
+  for (const it of S.ann[p]) {
+    if (it.k === 'cover') {
+      // abgedeckte Stellen des Plans auch in der Kopie verdecken (als Loch)
+      const b = bbox(it);
+      if (b[2] >= R[0] && b[0] <= R[2] && b[3] >= R[1] && b[1] <= R[3]) (base.holes = base.holes || []).push(it.pts.map(round3));
+      continue;
+    }
+    items.push(...(poly ? clipItemToPoly(it, poly, seg) : clipItemToRect(it, R, seg)));
+  }
   return { items: items.map((it) => translateItem(it, -R[0], -R[1])), w: R[2] - R[0], h: R[3] - R[1] };
 }
 export function copyArea() {
@@ -1251,6 +1269,39 @@ function endStamp(d) {
   setSelection([{ p: d.p, it }]);
 }
 
+// ---------- Abdecken: Fläche leeren
+function startCover(e, sx, sy, slot) {
+  const [dx, dy] = screenToDoc(sx, sy);
+  const p = pageFor(dx, dy);
+  const pg = S.doc.pages[p];
+  const lx = Math.max(0, Math.min(pg.w, dx - pg.ox)), ly = Math.max(0, Math.min(pg.h, dy - pg.oy));
+  drag = { type: 'cover', id: e.pointerId, ptype: e.pointerType, p, slot, rect: slot.mode === 'rect', x0: lx, y0: ly, poly: [lx, ly], sx, sy };
+}
+function moveCover(sx, sy) {
+  const d = drag, pg = S.doc.pages[d.p];
+  const [a0, b0] = localPt(sx, sy, d.p);
+  const lx = Math.max(-2, Math.min(pg.w + 2, a0)), ly = Math.max(-2, Math.min(pg.h + 2, b0));
+  if (d.rect) d.poly = [d.x0, d.y0, lx, d.y0, lx, ly, d.x0, ly];
+  else { const n = d.poly.length; if (dist(d.poly[n - 2], d.poly[n - 1], lx, ly) > pxToPage(2)) d.poly.push(lx, ly); }
+}
+function endCover(d) {
+  let poly = d.rect ? d.poly : simplify(d.poly, pxToPage(0.6));
+  const B = boundsOf(poly);
+  if (poly.length < 6 || B[2] - B[0] < pxToPage(4) || B[3] - B[1] < pxToPage(4)) return;
+  poly = poly.map(round3);
+  pushUndo();
+  const seg = pxToPage(1.2);
+  const out = [];
+  for (const it of S.ann[d.p]) {
+    const rep = cutItemByPoly(it, poly, seg);
+    if (rep) out.push(...rep); else out.push(it);
+  }
+  const col = d.slot.c || '#ffffff';
+  out.push({ t: 's', pts: poly, z: 1, p: 1, w: 0, c: col, f: col, fa: 1, k: 'cover' });
+  S.ann[d.p] = out;
+  changed();
+}
+
 // Radierer
 function startErase(e, sx, sy, slot) {
   drag = { type: 'erase', id: e.pointerId, ptype: e.pointerType, mode: slot.mode || 'part', rPx: slot.size || 12, sx, sy, lx: sx, ly: sy, changed: false };
@@ -1411,6 +1462,7 @@ function startAction(e, sx, sy) {
   else if (slot.type === 'text') startText(e, sx, sy, slot);
   else if (slot.type === 'measure') startMeasure(e, sx, sy);
   else if (slot.type === 'stamp') startStamp(e, sx, sy, slot);
+  else if (slot.type === 'cover') startCover(e, sx, sy, slot);
   invalidate('live');
 }
 
@@ -1432,6 +1484,7 @@ function moveAction(sx, sy, e) {
   else if (d.type === 'area') moveArea(sx, sy);
   else if (d.type === 'text' || d.type === 'stamp') { d.sx = sx; d.sy = sy; }
   else if (d.type === 'measure') moveMeasure(sx, sy);
+  else if (d.type === 'cover') moveCover(sx, sy);
   else if (d.type === 'mhandle') { moveHandleDrag(sx, sy); invalidate('ink'); }
   invalidate('live');
   if (d.type === 'seldrag') invalidate('ink');
@@ -1445,6 +1498,7 @@ function endAction() {
   if (d.type === 'mhandle') { endHandleDrag(d); invalidate('live'); return; }
   if (d.type === 'measure') { endMeasure(d); invalidate('live'); return; }
   if (d.type === 'stamp') { endStamp(d); invalidate('live'); return; }
+  if (d.type === 'cover') { endCover(d); invalidate('live'); return; }
   if (d.type === 'pen') endPen(d);
   else if (d.type === 'text') endText(d);
   else if (d.type === 'erase') { if (d.changed) changed(); }
@@ -1802,15 +1856,47 @@ export async function newBlank(wMm, hMm) {
   await loadPdfBytes(bytes, `Blatt_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
+function parsePages(str, n) {
+  const set = new Set();
+  for (const part of String(str).split(/[,;\s]+/)) {
+    const m = part.match(/^(\d+)(?:-(\d+))?$/);
+    if (!m) continue;
+    const a = +m[1], b = m[2] ? +m[2] : a;
+    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) if (i >= 1 && i <= n) set.add(i - 1);
+  }
+  return [...set].sort((x, y) => x - y);
+}
 export async function doExport() {
   if (!S.doc) return;
+  const n = S.doc.pages.length;
+  let pageList = null;
+  if (n > 1) {
+    const cur = currentPage();
+    const choice = await ui.choose(`Welche Seiten exportieren? (Dokument hat ${n} Seiten)`, [
+      { label: 'Abbrechen', value: null },
+      { label: 'Seiten wählen …', value: 'pick' },
+      { label: `Nur Seite ${cur + 1}`, value: 'cur' },
+      { label: 'Alle Seiten', value: 'all', cls: 'primary' },
+    ]);
+    if (!choice) return;
+    if (choice === 'cur') pageList = [cur];
+    if (choice === 'pick') {
+      const str = await ui.prompt(`Seiten angeben, z. B. „1“, „1,3“ oder „2-4“ (1–${n}):`, String(cur + 1));
+      if (str == null) return;
+      pageList = parsePages(str, n);
+      if (!pageList.length) { ui.alert('Keine gültigen Seitenzahlen erkannt.'); return; }
+    }
+    if (pageList && pageList.length === n) pageList = null;
+  }
   ui.busy(true, 'Exportiere als Vektor-PDF …');
   try {
     const used = new Set(S.ann.flat().filter((it) => it.t === 'i').map((it) => it.sid));
-    const json = S.settings.editable ? JSON.stringify({ v: 2, ann: S.ann.map((l) => l.map(serialize)), scales: S.scales, stamps: stampPayload(used) }) : null;
-    const out = await exportPdf({ bytes: S.doc.bytes, pages: S.doc.pages, ann: S.ann, editableJson: json, getImage: (id) => getStamp(id) });
+    // Bearbeitbare Daten nur beim Export aller Seiten (sonst passen Seitenzahlen nicht)
+    const json = S.settings.editable && !pageList ? JSON.stringify({ v: 2, ann: S.ann.map((l) => l.map(serialize)), scales: S.scales, stamps: stampPayload(used) }) : null;
+    const out = await exportPdf({ bytes: S.doc.bytes, pages: S.doc.pages, ann: S.ann, editableJson: json, getImage: (id) => getStamp(id), pageList });
     const base = S.doc.name.replace(/\.pdf$/i, '').replace(/_bearbeitet$/, '');
-    const file = new File([out], `${base}_bearbeitet.pdf`, { type: 'application/pdf' });
+    const suffix = pageList ? `_S${pageList.length === 1 ? pageList[0] + 1 : pageList.map((i) => i + 1).join('-')}` : '';
+    const file = new File([out], `${base}${suffix}_bearbeitet.pdf`, { type: 'application/pdf' });
     ui.busy(false);
     ui.offerFile(file, 'Export fertig');
   } catch (err) {

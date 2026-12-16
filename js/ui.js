@@ -21,6 +21,7 @@ const ICON = {
   menu: '<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>',
   paste: '<rect x="5.5" y="4.5" width="13" height="16.5" rx="2"/><path d="M9 4.5V3h6v1.5"/><path d="M9 11h6M9 15h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  cover: '<rect x="3.5" y="5.5" width="17" height="13" rx="2" fill="currentColor" fill-opacity="0.25"/><path d="M7 15l3.5-5 3 3.5 2-2.5L18 15" stroke-dasharray="2 1.8"/>',
   measure: '<path d="M3 15l12-12 6 6-12 12z"/><path d="M7 11l2 2M10 8l1.5 1.5M13 5l2 2"/><path d="M3 21h4M3 19v4" stroke-width="1.4"/>',
   stamp: '<path d="M9 3h6l-1 7h-4z"/><path d="M4 14a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3H4z"/><path d="M5 21h14"/>',
   addpdf: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v7M8.5 14.5h7"/>',
@@ -32,7 +33,7 @@ const svg = (name, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="
 const COLORS = ['#000000', '#5f6368', '#1f5fd6', '#0b8043', '#d32f2f', '#e8710a', '#8e24aa', '#00838f', '#ffd400', '#7cb342', '#f06292', '#ffffff'];
 const ISO = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 const KIND_LABEL = { solid: 'Linie', dash: 'Strich', dashdot: 'Strichpunkt', marker: 'Marker' };
-const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text', measure: 'Messen', stamp: 'Stempel' };
+const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text', measure: 'Messen', stamp: 'Stempel', cover: 'Abdecken' };
 const TEXT_H = [2.5, 3.5, 5, 7, 10]; // ISO 3098 Schrifthöhen (mm)
 const CAP = 0.718; // Versalhöhe Helvetica
 const fsFromH = (h) => mm2pt(h) / CAP;
@@ -61,6 +62,7 @@ function defaultSlots() {
     { id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) },
     { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) },
     { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 },
+    { id: newId(), type: 'cover', mode: 'lasso', c: '#ffffff' },
   ];
 }
 
@@ -74,6 +76,14 @@ export function initUI(app) {
   if (!lsGet('mig2', false)) {
     if (!slots.some((s) => s.type === 'text')) slots.push({ id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) });
     lsSet('mig2', true);
+    lsSet('slots', slots);
+  }
+  if (!lsGet('mig5', false)) {
+    if (!slots.some((s) => s.type === 'cover')) {
+      const i = slots.findIndex((s) => s.type === 'eraser');
+      slots.splice(i >= 0 ? i + 1 : slots.length, 0, { id: newId(), type: 'cover', mode: 'lasso', c: '#ffffff' });
+    }
+    lsSet('mig5', true);
     lsSet('slots', slots);
   }
   if (!lsGet('mig4', false)) {
@@ -169,6 +179,7 @@ export function initUI(app) {
       return st && st.img ? `<img class="stth" src="${st.img.src}" alt=""><span class="wl">${Math.round(s.wmm || 60)} mm</span>` : svg('stamp', 'class="ic"');
     }
     if (s.type === 'area') return svg(s.mode === 'lasso' ? 'arealasso' : 'area', 'class="ic"');
+    if (s.type === 'cover') return `${svg('cover', 'class="ic"')}<svg class="sw" viewBox="0 0 30 8"><rect x="4" y="1" width="22" height="6" rx="1.5" fill="${s.c || '#ffffff'}" stroke="#888" stroke-width="0.8"/></svg>`;
     return svg(s.type, 'class="ic"');
   }
 
@@ -326,6 +337,11 @@ export function initUI(app) {
         <div class="row"><input id="stW" type="range" min="10" max="250" value="${Math.round(s.wmm || 60)}"><span id="stWv" class="val">${Math.round(s.wmm || 60)} mm</span></div>
         <div class="hint">Auf die Seite tippen = Stempel setzen. Gesetzten Stempel antippen = auswählen, dann verschieben oder am blauen Punkt größer/kleiner ziehen. Tipp: PNG mit transparentem Hintergrund verwenden.</div>`;
     }
+    if (s.type === 'cover') {
+      html += `<div class="row seg"><button data-am="lasso" class="${s.mode !== 'rect' ? 'on' : ''}">Freihand</button><button data-am="rect" class="${s.mode === 'rect' ? 'on' : ''}">Rechteck</button></div>
+        <div class="row colors">${COLORS.map((c) => `<button class="col${(s.c || '#ffffff') === c ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>
+        <div class="hint">Fläche umfahren = dort alles entfernen: Der Plan wird sauber abgedeckt, eingefügte Bereiche bekommen ein echtes Loch, eigene Striche werden abgeschnitten. Was du danach zeichnest, liegt immer darüber. Besser als mit weißem Stift zu malen: keine Lücken in Linien, kleinere Datei.</div>`;
+    }
     if (s.type === 'area') {
       html += `<div class="row seg"><button data-am="rect" class="${s.mode !== 'lasso' ? 'on' : ''}">Rechteck</button><button data-am="lasso" class="${s.mode === 'lasso' ? 'on' : ''}">Freihand (Lasso)</button></div>
         <div class="hint">Fläche auswählen → „Duplizieren“ (direkt daneben, zum Verschieben) oder „Kopieren“ und später „Einfügen“. PDF-Inhalt und Zeichnungen werden mitgenommen und bleiben Vektor.</div>`;
@@ -417,7 +433,7 @@ export function initUI(app) {
 
   function openAddMenu(anchor) {
     const el = openPopover(anchor, `<div class="pt">Werkzeug hinzufügen</div>
-      <div class="list">${['pen', 'eraser', 'lasso', 'area', 'text', 'measure', 'stamp'].map((t) => `<button data-t="${t}">${svg(t === 'area' ? 'area' : t)}<span>${TYPE_LABEL[t]}</span></button>`).join('')}</div>`);
+      <div class="list">${['pen', 'eraser', 'cover', 'lasso', 'area', 'text', 'measure', 'stamp'].map((t) => `<button data-t="${t}">${svg(t === 'area' ? 'area' : t)}<span>${TYPE_LABEL[t]}</span></button>`).join('')}</div>`);
     el.querySelectorAll('[data-t]').forEach((b) => (b.onclick = () => {
       const t = b.dataset.t;
       const p = penSlot();
@@ -425,7 +441,8 @@ export function initUI(app) {
         : t === 'eraser' ? { id: newId(), type: 'eraser', mode: 'part', size: 12 }
           : t === 'text' ? { id: newId(), type: 'text', c: p ? p.c : '#000000', fs: fsFromH(3.5) }
             : t === 'measure' ? { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) }
-              : t === 'stamp' ? { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 } : { id: newId(), type: t };
+              : t === 'stamp' ? { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 }
+                : t === 'cover' ? { id: newId(), type: 'cover', mode: 'lasso', c: '#ffffff' } : { id: newId(), type: t };
       slots.push(s);
       activeId = s.id;
       if (t === 'pen') lastPenId = s.id;
@@ -764,5 +781,5 @@ export function initUI(app) {
     app.invalidate('live');
   }
 
-  return { activeSlot, refresh, toast, busy, confirm, alert, prompt, offerFile, closePopovers, positionBars, textDialog, rememberText, scaleDialog, popOpen: () => !pop.classList.contains('hidden') };
+  return { activeSlot, refresh, toast, busy, confirm, alert, prompt, offerFile, closePopovers, positionBars, textDialog, rememberText, scaleDialog, choose: (msg, buttons) => dialog(`<p>${esc(msg)}</p>`, buttons), popOpen: () => !pop.classList.contains('hidden') };
 }

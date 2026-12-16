@@ -210,6 +210,16 @@ export function drawClipCanvas(ctx, it, canvas) {
     }
     ctx.closePath(); ctx.clip();
   }
+  // abgedeckte Stellen: Rechteck + Loch mit gerade/ungerade-Regel
+  for (const hole of it.holes || []) {
+    ctx.beginPath();
+    ctx.rect(-1e5, -1e5, 2e5, 2e5);
+    for (let k = 0; k < hole.length; k += 2) {
+      const X = (hole[k] - it.sx) * it.s, Y = (hole[k + 1] - it.sy) * it.s;
+      k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
+    }
+    ctx.closePath(); ctx.clip('evenodd');
+  }
   ctx.drawImage(canvas, 0, 0, it.sw * it.s, it.sh * it.s);
   ctx.restore();
 }
@@ -248,6 +258,10 @@ export function strokeItem(ctx, it, minW, colorOverride) {
   if (it.t === 'x') return drawText(ctx, it, colorOverride);
   if (it.t === 'm') return drawMeasure(ctx, it, minW, colorOverride);
   if (it.t === 'i') return drawImageItem(ctx, it);
+  if (it.k === 'cover') {
+    ctx.save(); ctx.fillStyle = colorOverride || it.f || '#ffffff'; ctx.fill(path2d(it)); ctx.restore();
+    return;
+  }
   ctx.save();
   if (it.f && canFill(it)) {
     ctx.globalAlpha = it.fa == null ? 1 : it.fa;
@@ -344,9 +358,10 @@ export function hit(it, x, y, r) {
     if (p.length === 2) return dist(x, y, p[0], p[1]) <= rr;
     for (let i = 2; i < p.length; i += 2) if (distToSeg(x, y, p[i - 2], p[i - 1], p[i], p[i + 1]) <= rr) return true;
     if (it.z && p.length >= 6 && distToSeg(x, y, p[p.length - 2], p[p.length - 1], p[0], p[1]) <= rr) return true;
+    if (it.z && it.f && pointInPoly(x, y, p)) return true;
     return false;
   }
-  if (it.t === 'c') return Math.abs(dist(x, y, it.cx, it.cy) - it.r) <= rr;
+  if (it.t === 'c') return Math.abs(dist(x, y, it.cx, it.cy) - it.r) <= rr || (!!it.f && dist(x, y, it.cx, it.cy) <= it.r);
   if (it.t === 'a') {
     if (Math.abs(dist(x, y, it.cx, it.cy) - it.r) > rr) return false;
     return hit({ t: 's', pts: toPolyline(it, it.r / 20), w: it.w }, x, y, r);
@@ -359,7 +374,7 @@ const withProps = (it, props) => Object.assign({}, it, props);
 
 // Teilweises Radieren: gibt null zurück, wenn nichts getroffen wurde, sonst Ersatzliste.
 export function eraseFrom(it, x, y, r, segLen) {
-  if (it.t === 'k' || it.t === 'x' || it.t === 'm' || it.t === 'i') return null;
+  if (it.t === 'k' || it.t === 'x' || it.t === 'm' || it.t === 'i' || it.k === 'cover') return null;
   if (!hit(it, x, y, r)) return null;
   const p = toPolyline(it, segLen);
   // Verdichten, damit auch lange Segmente sauber geteilt werden
@@ -444,6 +459,7 @@ export function restyle(it, props) {
     if ((k === 'f' || k === 'fa') && !canFill(it)) continue;
     p[k] = v;
   }
+  if (it.k === 'cover' && p.c) p.f = p.c;
   if (!Object.keys(p).length) return it;
   const out = withProps(it, p);
   if (out.f == null) { delete out.f; delete out.fa; }
@@ -614,6 +630,29 @@ export function shapeInfo(it) {
     }
   }
   return '';
+}
+
+// Abdecken: Teile eines Objekts innerhalb der Fläche entfernen.
+// Rückgabe null = unverändert, sonst Ersatzliste.
+export function cutItemByPoly(it, poly, segLen) {
+  if (it.t === 'x' || it.t === 'm' || it.t === 'i' || it.k === 'cover') return null;
+  const R = boundsOf(poly), b = bbox(it);
+  if (b[2] < R[0] || b[0] > R[2] || b[3] < R[1] || b[1] > R[3]) return null;
+  if (it.t === 'k') {
+    const src = [];
+    for (let i = 0; i < poly.length; i += 2) src.push(...destToClip(it, poly[i], poly[i + 1]));
+    return [{ ...it, holes: [...(it.holes || []), src.map(round3)] }];
+  }
+  const dense = densify(toPolyline(it, segLen), segLen);
+  const parts = [];
+  let cur = [], cut = false;
+  for (let i = 0; i < dense.length; i += 2) {
+    if (!pointInPoly(dense[i], dense[i + 1], poly)) cur.push(dense[i], dense[i + 1]);
+    else { cut = true; if (cur.length >= 4) parts.push(cur); cur = []; }
+  }
+  if (!cut) return null;
+  if (cur.length >= 4) parts.push(cur);
+  return parts.map((pts) => ({ t: 's', pts: pts.map(round3), w: it.w, c: it.c, k: it.k, p: 1 }));
 }
 
 // Kompakte Serialisierung (3 Nachkommastellen)
