@@ -175,16 +175,71 @@ function drawMeasure(ctx, it, minW, colorOverride) {
   ctx.restore();
 }
 
+// ---------- Gedrehte Ausschnitte / Stempel
+// Ausschnitt: Quellpunkt -> Zielseite
+export function clipToDest(it, px, py) {
+  const lx = (px - it.sx) * it.s, ly = (py - it.sy) * it.s;
+  const r = it.rot || 0, c = Math.cos(r), n = Math.sin(r);
+  return [it.x + lx * c - ly * n, it.y + lx * n + ly * c];
+}
+export function destToClip(it, X, Y) {
+  const r = -(it.rot || 0), c = Math.cos(r), n = Math.sin(r);
+  const dx = X - it.x, dy = Y - it.y;
+  return [it.sx + (dx * c - dy * n) / it.s, it.sy + (dx * n + dy * c) / it.s];
+}
+function clipCorners(it) {
+  return [[it.sx, it.sy], [it.sx + it.sw, it.sy], [it.sx + it.sw, it.sy + it.sh], [it.sx, it.sy + it.sh]].map(([x, y]) => clipToDest(it, x, y));
+}
+export function imageCorners(it) {
+  const cx = it.x + it.w / 2, cy = it.y + it.h / 2, r = it.rot || 0, c = Math.cos(r), n = Math.sin(r);
+  return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => {
+    const lx = (a * it.w) / 2, ly = (b * it.h) / 2;
+    return [cx + lx * c - ly * n, cy + lx * n + ly * c];
+  });
+}
+// Zeichnet einen gerenderten Ausschnitt (Canvas) inkl. Drehung und Freihand-Beschnitt
+export function drawClipCanvas(ctx, it, canvas) {
+  ctx.save();
+  ctx.translate(it.x, it.y);
+  if (it.rot) ctx.rotate(it.rot);
+  for (const poly of it.polys || []) {
+    ctx.beginPath();
+    for (let k = 0; k < poly.length; k += 2) {
+      const X = (poly[k] - it.sx) * it.s, Y = (poly[k + 1] - it.sy) * it.s;
+      k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
+    }
+    ctx.closePath(); ctx.clip();
+  }
+  ctx.drawImage(canvas, 0, 0, it.sw * it.s, it.sh * it.s);
+  ctx.restore();
+}
+function inQuad(x, y, c) {
+  let inside = false;
+  for (let i = 0, j = 3; i < 4; j = i++) {
+    const [xi, yi] = c[i], [xj, yj] = c[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+const cornersBox = (c) => {
+  const xs = c.map((p) => p[0]), ys = c.map((p) => p[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+};
+
 // ---------- Stempel (Bild)
 let imageResolver = () => null;
 export const setImageResolver = (fn) => { imageResolver = fn; };
 function drawImageItem(ctx, it) {
   const img = imageResolver(it.sid);
-  if (img) ctx.drawImage(img, it.x, it.y, it.w, it.h);
+  ctx.save();
+  ctx.translate(it.x + it.w / 2, it.y + it.h / 2);
+  if (it.rot) ctx.rotate(it.rot);
+  if (img) ctx.drawImage(img, -it.w / 2, -it.h / 2, it.w, it.h);
   else {
-    ctx.save(); ctx.strokeStyle = '#c62828'; ctx.lineWidth = it.h / 60; ctx.setLineDash([it.h / 15, it.h / 25]);
-    ctx.strokeRect(it.x, it.y, it.w, it.h); ctx.restore();
+    ctx.strokeStyle = '#c62828'; ctx.lineWidth = it.h / 60; ctx.setLineDash([it.h / 15, it.h / 25]);
+    ctx.strokeRect(-it.w / 2, -it.h / 2, it.w, it.h);
   }
+  ctx.restore();
 }
 
 // Zeichnet ein Objekt auf einen Canvas-Kontext, dessen Transformation bereits Seitenkoordinaten abbildet.
@@ -230,13 +285,13 @@ export function bbox(it) {
     const h = it.r + it.w / 2;
     return [it.cx - h, it.cy - h, it.cx + h, it.cy + h];
   }
-  if (it.t === 'k') return [it.x, it.y, it.x + it.sw * it.s, it.y + it.sh * it.s];
+  if (it.t === 'k') return cornersBox(clipCorners(it));
   if (it.t === 'x' || it.t === 'm') {
     const c = it.t === 'x' ? textCorners(it) : [...measureGeom(it).box, [it.x0, it.y0], [it.x1, it.y1]];
     const xs = c.map((p) => p[0]), ys = c.map((p) => p[1]);
     return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
   }
-  if (it.t === 'i') return [it.x, it.y, it.x + it.w, it.y + it.h];
+  if (it.t === 'i') return cornersBox(imageCorners(it));
   return [0, 0, 0, 0];
 }
 
@@ -247,7 +302,7 @@ export function samplePoints(it) {
   if (it.t === 'k') { const b = bbox(it); return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; }
   if (it.t === 'x') { const c = textCorners(it); const b = bbox(it); return [...c.flat(), (b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; }
   if (it.t === 'm') return [it.x0, it.y0, (it.x0 + it.x1) / 2, (it.y0 + it.y1) / 2, it.x1, it.y1];
-  if (it.t === 'i') return [it.x, it.y, it.x + it.w, it.y, it.x + it.w, it.y + it.h, it.x, it.y + it.h, it.x + it.w / 2, it.y + it.h / 2];
+  if (it.t === 'i') return [...imageCorners(it).flat(), it.x + it.w / 2, it.y + it.h / 2];
   return [];
 }
 
@@ -282,7 +337,7 @@ export function hitText(it, x, y, pad = 0) {
 export function hit(it, x, y, r) {
   if (it.t === 'x') return hitText(it, x, y);
   if (it.t === 'm') return distToSeg(x, y, it.x0, it.y0, it.x1, it.y1) <= r + it.w / 2 || inPoly4(x, y, measureGeom(it).box);
-  if (it.t === 'i') return x >= it.x && x <= it.x + it.w && y >= it.y && y <= it.y + it.h;
+  if (it.t === 'i') return inQuad(x, y, imageCorners(it));
   const rr = r + it.w / 2;
   if (it.t === 's') {
     const p = it.pts;
@@ -296,7 +351,7 @@ export function hit(it, x, y, r) {
     if (Math.abs(dist(x, y, it.cx, it.cy) - it.r) > rr) return false;
     return hit({ t: 's', pts: toPolyline(it, it.r / 20), w: it.w }, x, y, r);
   }
-  if (it.t === 'k') { const b = bbox(it); return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]; }
+  if (it.t === 'k') return inQuad(x, y, clipCorners(it));
   return false;
 }
 
@@ -354,8 +409,29 @@ export function scaleItem(it, ox, oy, f) {
   if (it.t === 'c' || it.t === 'a') return withProps(it, { cx: sx(it.cx), cy: sy(it.cy), r: it.r * f });
   if (it.t === 'k') return withProps(it, { x: sx(it.x), y: sy(it.y), s: it.s * f });
   if (it.t === 'x') return withProps(it, { x: sx(it.x), y: sy(it.y), fs: it.fs * f });
-  if (it.t === 'i') return withProps(it, { x: sx(it.x), y: sy(it.y), w: it.w * f, h: it.h * f });
+  if (it.t === 'i') { const cx = sx(it.x + it.w / 2), cy = sy(it.y + it.h / 2); return withProps(it, { x: cx - (it.w * f) / 2, y: cy - (it.h * f) / 2, w: it.w * f, h: it.h * f }); }
   if (it.t === 'm') return withProps(it, { x0: sx(it.x0), y0: sy(it.y0), x1: sx(it.x1), y1: sy(it.y1) });
+  return it;
+}
+
+// Dreht um (ox,oy) um th (Bogenmaß, im Uhrzeigersinn auf dem Bildschirm)
+export function rotateItem(it, ox, oy, th) {
+  const c = Math.cos(th), n = Math.sin(th);
+  const R = (x, y) => [ox + (x - ox) * c - (y - oy) * n, oy + (x - ox) * n + (y - oy) * c];
+  if (it.t === 's') {
+    const pts = new Array(it.pts.length);
+    for (let i = 0; i < pts.length; i += 2) { const q = R(it.pts[i], it.pts[i + 1]); pts[i] = round3(q[0]); pts[i + 1] = round3(q[1]); }
+    return withProps(it, { pts });
+  }
+  if (it.t === 'c') { const [cx, cy] = R(it.cx, it.cy); return withProps(it, { cx, cy }); }
+  if (it.t === 'a') { const [cx, cy] = R(it.cx, it.cy); return withProps(it, { cx, cy, a0: it.a0 + th }); }
+  if (it.t === 'x') { const [x, y] = R(it.x, it.y); return withProps(it, { x, y, r: (((it.r || 0) + (th * 180) / Math.PI) % 360 + 360) % 360 }); }
+  if (it.t === 'm') { const [x0, y0] = R(it.x0, it.y0), [x1, y1] = R(it.x1, it.y1); return withProps(it, { x0, y0, x1, y1 }); }
+  if (it.t === 'i') {
+    const [cx, cy] = R(it.x + it.w / 2, it.y + it.h / 2);
+    return withProps(it, { x: cx - it.w / 2, y: cy - it.h / 2, rot: (it.rot || 0) + th });
+  }
+  if (it.t === 'k') { const [x, y] = R(it.x, it.y); return withProps(it, { x, y, rot: (it.rot || 0) + th }); }
   return it;
 }
 
@@ -376,18 +452,7 @@ export function restyle(it, props) {
 
 // Schneidet Objekt auf Rechteck [x0,y0,x1,y1] zu (für "Bereich kopieren").
 export function clipItemToRect(it, R, segLen) {
-  if (it.t === 'k') {
-    const D = bbox(it);
-    const x0 = Math.max(D[0], R[0]), y0 = Math.max(D[1], R[1]);
-    const x1 = Math.min(D[2], R[2]), y1 = Math.min(D[3], R[3]);
-    if (x1 <= x0 || y1 <= y0) return [];
-    return [{
-      t: 'k', src: it.src, s: it.s,
-      sx: it.sx + (x0 - it.x) / it.s, sy: it.sy + (y0 - it.y) / it.s,
-      sw: (x1 - x0) / it.s, sh: (y1 - y0) / it.s,
-      x: x0, y: y0,
-    }];
-  }
+  if (it.t === 'k') return clipNested(it, [R[0], R[1], R[2], R[1], R[2], R[3], R[0], R[3]]);
   const b = bbox(it);
   if (it.t === 'x' || it.t === 'm' || it.t === 'i') { const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2; return cx >= R[0] && cx <= R[2] && cy >= R[1] && cy <= R[3] ? [it] : []; }
   if (b[0] >= R[0] && b[1] >= R[1] && b[2] <= R[2] && b[3] <= R[3]) return [it];
@@ -409,17 +474,21 @@ function densify(p, step) {
   return out;
 }
 
+// Eingefügter Ausschnitt innerhalb einer Kopierfläche: Umriss als weiteren Beschnitt anhängen
+function clipNested(it, outline) {
+  const D = bbox(it);
+  const xs = outline.filter((_, i) => i % 2 === 0), ys = outline.filter((_, i) => i % 2 === 1);
+  if (D[2] < Math.min(...xs) || D[0] > Math.max(...xs) || D[3] < Math.min(...ys) || D[1] > Math.max(...ys)) return [];
+  const src = [];
+  for (let i = 0; i < outline.length; i += 2) src.push(...destToClip(it, outline[i], outline[i + 1]));
+  return [{ ...it, polys: [...(it.polys || []), src.map(round3)] }];
+}
+
 // Schneidet Objekt auf eine Freihand-Fläche (Polygon, flaches Array) zu.
 export function clipItemToPoly(it, poly, segLen) {
   const xs = poly.filter((_, i) => i % 2 === 0), ys = poly.filter((_, i) => i % 2 === 1);
   const R = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-  if (it.t === 'k') {
-    return clipItemToRect(it, R, segLen).map((c) => {
-      const src = [];
-      for (let i = 0; i < poly.length; i += 2) src.push(c.sx + (poly[i] - c.x) / c.s, c.sy + (poly[i + 1] - c.y) / c.s);
-      return { ...c, polys: [...(c.polys || []), src.map(round3)] };
-    });
-  }
+  if (it.t === 'k') return clipNested(it, poly);
   const b = bbox(it);
   if (it.t === 'x' || it.t === 'm' || it.t === 'i') return pointInPoly((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, poly) ? [it] : [];
   if (b[2] < R[0] || b[0] > R[2] || b[3] < R[1] || b[1] > R[3]) return [];

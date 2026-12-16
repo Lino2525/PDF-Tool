@@ -499,7 +499,7 @@ export function initUI(app) {
 
   // ------------------------------------------------------------ Schwebende Leisten (Auswahl / Bereich)
   const selbar = $('selbar'), areabar = $('areabar');
-  selbar.innerHTML = `<button data-a="edit" class="accent">Text bearbeiten</button><button data-a="calib" class="accent" title="Maßstab aus dieser Strecke berechnen">Maßstab kalibrieren</button><button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button>
+  selbar.innerHTML = `<button data-a="edit" class="accent">Text bearbeiten</button><button data-a="calib" class="accent" title="Maßstab aus dieser Strecke berechnen">Maßstab kalibrieren</button><button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button><button data-a="rot" title="Um 90° drehen">↻ 90°</button>
     <button data-a="color" title="Farbe des aktuellen Stifts übernehmen"><span class="dot"></span>Farbe</button>
     <button data-a="width" title="Stärke des aktuellen Stifts übernehmen">Stärke</button>
     <button data-a="fill" title="Geschlossene Formen füllen">Füllung</button><button data-a="del" class="danger">Löschen</button>`;
@@ -508,6 +508,7 @@ export function initUI(app) {
     if (a === 'copy') app.copySelection();
     if (a === 'cut') app.cutSelection();
     if (a === 'dup') app.duplicateSelection();
+    if (a === 'rot') app.rotateSelection(Math.PI / 2);
     if (a === 'del') app.deleteSelection();
     if (a === 'color' && p) app.restyleSelection({ c: p.c });
     if (a === 'width' && p) app.restyleSelection({ w: p.w });
@@ -581,7 +582,7 @@ export function initUI(app) {
       void anyText;
       const dot = selbar.querySelector('.dot');
       if (dot && p) dot.style.background = p.c;
-      placeBar(selbar, ...box);
+      placeBar(selbar, box[0], box[1] - 48, box[2], box[3]); // Platz für den Dreh-Griff
     } else selbar.classList.add('hidden');
     if (S.area && !drag) {
       const pg = S.doc.pages[S.area.p], r = S.area.r;

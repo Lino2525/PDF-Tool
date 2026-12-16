@@ -10,7 +10,7 @@ import { exportPdf, blankPdf, mergeInto, ATTACH_DATA, ATTACH_ORIGINAL } from './
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
 import { initUI } from './ui.js';
 import { loadStamps, getStamp, setStampListener, stampPayload, importPayload } from './stamps.js';
-import { setImageResolver, measureGeom, isEditable, handlesOf, applyHandle, keyPoints, handleNeighbor, shapeInfo, canFill } from './items.js';
+import { setImageResolver, measureGeom, rotateItem, drawClipCanvas, isEditable, handlesOf, applyHandle, keyPoints, handleNeighbor, shapeInfo, canFill } from './items.js';
 
 const $ = (id) => document.getElementById(id);
 const GAP = 24;            // Abstand zwischen Seiten (pt)
@@ -270,26 +270,14 @@ function drawClip(ctx, it) {
   const key = clipKey(it);
   const need = Math.min(it.s * S.view.s * S.dpr * 1.25, Math.sqrt(6e6 / Math.max(1, it.sw * it.sh)), 12);
   let e = clipCache.get(key);
-  if (e && e.canvas) {
-    if (it.polys && it.polys.length) {
-      ctx.save();
-      for (const poly of it.polys) {
-        ctx.beginPath();
-        for (let k = 0; k < poly.length; k += 2) {
-          const X = it.x + (poly[k] - it.sx) * it.s, Y = it.y + (poly[k + 1] - it.sy) * it.s;
-          k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
-        }
-        ctx.closePath(); ctx.clip();
-      }
-      ctx.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
-      ctx.restore();
-    } else ctx.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
-  }
+  if (e && e.canvas) drawClipCanvas(ctx, it, e.canvas);
   else {
     ctx.save();
+    ctx.translate(it.x, it.y);
+    if (it.rot) ctx.rotate(it.rot);
     ctx.setLineDash([4 / S.view.s, 4 / S.view.s]);
     ctx.strokeStyle = '#999'; ctx.lineWidth = 1 / S.view.s;
-    ctx.strokeRect(it.x, it.y, it.sw * it.s, it.sh * it.s);
+    ctx.strokeRect(0, 0, it.sw * it.s, it.sh * it.s);
     ctx.restore();
   }
   if (!e || (!e.task && e.scale < need * 0.7)) {
@@ -511,6 +499,17 @@ function drawLive() {
     x.fillStyle = '#fff';
     x.beginPath(); x.arc(hx, hy, 4, 0, Math.PI * 2); x.fill();
     }
+    const rh = rotHandlePos();
+    if (rh && !(drag && drag.type === 'seldrag')) {
+      x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
+      x.strokeStyle = '#1a73e8'; x.lineWidth = 1.2;
+      x.beginPath(); x.moveTo(rh[0], rh[1] + 11); x.lineTo(rh[0], rh[2]); x.stroke();
+      x.fillStyle = '#1a73e8'; x.beginPath(); x.arc(rh[0], rh[1], 12, 0, Math.PI * 2); x.fill();
+      x.strokeStyle = '#fff'; x.lineWidth = 1.8; x.lineCap = 'round';
+      x.beginPath(); x.arc(rh[0], rh[1], 5.5, -Math.PI * 0.35, Math.PI * 1.25); x.stroke();
+      const ax = rh[0] + 5.5 * Math.cos(-Math.PI * 0.35), ay = rh[1] + 5.5 * Math.sin(-Math.PI * 0.35);
+      x.beginPath(); x.moveTo(ax - 3.5, ay - 1.5); x.lineTo(ax, ay); x.lineTo(ax + 0.5, ay - 4); x.stroke();
+    }
   }
 
   // erster Messpunkt
@@ -578,6 +577,10 @@ function drawLive() {
   } else if (drag.type === 'seldrag' && drag.mode === 'scale') {
     x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
     label(x, drag.sx, drag.sy, `${Math.round(drag.f * 100)} %`);
+  } else if (drag.type === 'seldrag' && drag.mode === 'rotate') {
+    x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
+    let deg = (-drag.th * 180) / Math.PI;
+    label(x, drag.sx, drag.sy, `${deg > 0 ? '⟲' : deg < 0 ? '⟳' : ''} ${fmt(Math.abs(deg))}°`);
   }
 }
 
@@ -665,7 +668,7 @@ function selectInPolygon(poly) {
 }
 
 // Wendet Dokument-Transformation (Verschieben/Skalieren) auf Auswahl an und ordnet Seiten neu zu
-function commitSelTransform(dx, dy, f, ax, ay) {
+function commitSelTransform(dx, dy, f, ax, ay, th = 0, cx = 0, cy = 0) {
   pushUndo();
   const removed = new Map();
   for (const r of S.sel.refs) {
@@ -679,6 +682,7 @@ function commitSelTransform(dx, dy, f, ax, ay) {
     const [ox, oy] = pageOff(r.p);
     let it = r.it;
     if (f !== 1) it = scaleItem(it, ax - ox, ay - oy, f);
+    if (th) it = rotateItem(it, cx - ox, cy - oy, th);
     if (dx || dy) it = translateItem(it, dx, dy);
     const b = bbox(it);
     const q = pageFor((b[0] + b[2]) / 2 + ox, (b[1] + b[3]) / 2 + oy);
@@ -690,6 +694,23 @@ function commitSelTransform(dx, dy, f, ax, ay) {
   for (const [q, list] of adds) S.ann[q] = [...S.ann[q], ...list];
   setSelection(out);
   changed();
+}
+
+export function rotateSelection(th) {
+  if (!S.sel) return;
+  const b = S.sel.bbox;
+  commitSelTransform(0, 0, 1, 0, 0, th, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2);
+}
+// Position des Dreh-Griffs (Bildschirm): über der Auswahl, unabhängig von der Ansichtsdrehung
+function rotHandlePos() {
+  if (!S.sel) return null;
+  const m = singleEditable();
+  if (m && (m.it.t === 'm' || m.it.t === 'c' || (m.it.t === 's' && m.it.pts.length === 4))) return null;
+  const b = S.sel.bbox;
+  const cs = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(([x, y]) => docToScreen(x, y));
+  const ys = cs.map((c) => c[1]);
+  const [cxs] = docToScreen((b[0] + b[2]) / 2, (b[1] + b[3]) / 2);
+  return [cxs, Math.min(...ys) - 34, Math.min(...ys)];
 }
 
 export function deleteSelection() {
@@ -810,7 +831,7 @@ export function copyAreaAsImage() {
     for (const it of S.ann[p]) {
       if (it.t === 'k') {
         const e = clipCache.get(clipKey(it));
-        if (e && e.canvas) x.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
+        if (e && e.canvas) drawClipCanvas(x, it, e.canvas);
       } else strokeItem(x, it, 0);
     }
     if (S.area && S.area.poly) {
@@ -1281,6 +1302,8 @@ function insideFilled(it, x, y) {
 }
 function selHitTest(sx, sy) {
   if (!S.sel) return null;
+  const rh = rotHandlePos();
+  if (rh && dist(sx, sy, rh[0], rh[1]) < 22) return 'rotate';
   const m = singleEditable();
   if (m) {
     const [ox, oy] = pageOff(m.p);
@@ -1298,7 +1321,9 @@ function selHitTest(sx, sy) {
 function startSelDrag(e, sx, sy, mode) {
   const [dx, dy] = screenToDoc(sx, sy);
   const b = S.sel.bbox;
-  drag = { type: 'seldrag', id: e.pointerId, ptype: e.pointerType, mode, x0: dx, y0: dy, T: [1, 0, 0, 1, 0, 0], dx: 0, dy: 0, f: 1, ax: b[0], ay: b[1], sx, sy };
+  drag = { type: 'seldrag', id: e.pointerId, ptype: e.pointerType, mode, x0: dx, y0: dy, T: [1, 0, 0, 1, 0, 0], dx: 0, dy: 0, f: 1, ax: b[0], ay: b[1], sx, sy, th: 0,
+    cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2 };
+  drag.a0 = Math.atan2(dy - drag.cy, dx - drag.cx);
   ui.refresh();
   invalidate('ink');
 }
@@ -1309,6 +1334,15 @@ function moveSelDrag(sx, sy) {
   if (d.mode === 'move') {
     d.dx = dx - d.x0; d.dy = dy - d.y0;
     d.T = translate(d.dx, d.dy);
+  } else if (d.mode === 'rotate') {
+    let th = Math.atan2(dy - d.cy, dx - d.cx) - d.a0;
+    while (th > Math.PI) th -= 2 * Math.PI;
+    while (th < -Math.PI) th += 2 * Math.PI;
+    const st = Math.PI / 12, sn = Math.round(th / st) * st;
+    if (Math.abs(th - sn) < (3 * Math.PI) / 180) th = sn; // 15°-Raster
+    d.th = th;
+    const c = Math.cos(th), n = Math.sin(th);
+    d.T = mul(translate(d.cx, d.cy), mul([c, n, -n, c, 0, 0], translate(-d.cx, -d.cy)));
   } else {
     const b = S.sel.bbox;
     const d0 = dist(d.ax, d.ay, b[2], b[3]);
@@ -1321,6 +1355,7 @@ function endSelDrag() {
   drag = null;
   if (d.mode === 'move' && Math.hypot(d.dx, d.dy) < pxToPage(1)) { invalidate('ink'); ui.refresh(); return; }
   if (d.mode === 'move') commitSelTransform(d.dx, d.dy, 1, 0, 0);
+  else if (d.mode === 'rotate') { if (Math.abs(d.th) > 1e-4) commitSelTransform(0, 0, 1, 0, 0, d.th, d.cx, d.cy); else { invalidate('ink'); ui.refresh(); } }
   else commitSelTransform(0, 0, d.f, d.ax, d.ay);
 }
 
@@ -1798,6 +1833,7 @@ async function restore() {
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
   addDocument, toggleSideBySide, goToPage, currentPage,
+  rotateSelection,
   copyArea, duplicateArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
   cancelMeasure: () => { S.mPending = null; invalidate('live'); }, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,

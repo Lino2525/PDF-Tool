@@ -8,7 +8,7 @@ import {
   fillAndStroke, fill, clip, endPath, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
 } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { inv, mul, apply, translate } from './geom.js';
-import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom } from './items.js';
+import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom, clipToDest } from './items.js';
 
 export const ATTACH_ORIGINAL = 'pdftool-original.pdf';
 export const ATTACH_DATA = 'pdftool-data.json';
@@ -69,12 +69,13 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
         const emb = await out.embedPage(src.getPage(it.src), bb, [1, 0, 0, 1, 0, 0]);
         const name = page.node.newXObject('PdfToolClip', emb.ref);
         // Quell-Benutzerraum -> Quell-Seitenraum -> Ziel-Seitenraum
-        const M = mul(mul(translate(it.x, it.y), [it.s, 0, 0, it.s, 0, 0]), mul(translate(-it.sx, -it.sy), sp.vt));
+        const rc = Math.cos(it.rot || 0), rn = Math.sin(it.rot || 0);
+        const M = mul(mul(translate(it.x, it.y), mul([rc, rn, -rn, rc, 0, 0], [it.s, 0, 0, it.s, 0, 0])), mul(translate(-it.sx, -it.sy), sp.vt));
         ops.push(pushGraphicsState());
         for (const poly of it.polys || []) {
           // Freihand-Fläche als Beschneidungspfad (in Ziel-Seitenkoordinaten)
           for (let k = 0; k < poly.length; k += 2) {
-            const X = r4(it.x + (poly[k] - it.sx) * it.s), Y = r4(it.y + (poly[k + 1] - it.sy) * it.s);
+            const [X, Y] = clipToDest(it, poly[k], poly[k + 1]).map(r4);
             ops.push(k ? lineTo(X, Y) : moveTo(X, Y));
           }
           ops.push(closePath(), clip(), endPath());
@@ -94,7 +95,9 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
         }
         if (!emb) continue;
         const name = page.node.newXObject('PdfToolImg', emb.ref);
-        ops.push(pushGraphicsState(), concatTransformationMatrix(r4(it.w), 0, 0, r4(-it.h), r4(it.x), r4(it.y + it.h)), drawObject(name), popGraphicsState());
+        const ic = Math.cos(it.rot || 0), isn = Math.sin(it.rot || 0);
+        const IM = mul([ic, isn, -isn, ic, it.x + it.w / 2, it.y + it.h / 2], [it.w, 0, 0, -it.h, -it.w / 2, it.h / 2]);
+        ops.push(pushGraphicsState(), concatTransformationMatrix(...IM.map(r4)), drawObject(name), popGraphicsState());
         continue;
       }
       if (it.t === 'm') {
