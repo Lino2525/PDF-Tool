@@ -464,7 +464,7 @@ export function initUI(app) {
         <button data-a="resetbar"><span>Werkzeugleiste zurücksetzen</span></button>
         <button data-a="close" class="danger"><span>Dokument schließen</span></button>
       </div>
-      <div class="hint">Läuft komplett offline. PDFs und Zeichnungen bleiben auf diesem Gerät.<br>
+      <div class="hint">Version ${S.version ? S.version.slice(0, 7) : '–'} · Drehen: Auswahl → blauer Griff oben oder „↻ 90°“.<br>Läuft komplett offline. PDFs und Zeichnungen bleiben auf diesem Gerät.<br>
       Text ändern: mit Text-Werkzeug oder Lasso auf den Text tippen.<br>Messen: Messwerkzeug erneut antippen = Maßstab festlegen.<br>Weitere PDF oder Bild anhängen: Knopf mit Blatt und Plus.<br>Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
     const sideCb = el.querySelector('[data-side]');
     sideCb.onchange = () => app.toggleSideBySide();

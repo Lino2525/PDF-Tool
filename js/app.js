@@ -1850,13 +1850,39 @@ window.addEventListener('resize', () => requestAnimationFrame(resize));
 resize();
 restore();
 
+// ---------------------------------------------------------------- Updates
+// Neue Version: Hinweis zeigen, Antippen speichert und lädt neu (Zeichnungen bleiben erhalten)
+function showUpdateBanner() {
+  const b = $('update');
+  if (!b || !b.classList.contains('hidden')) return;
+  b.classList.remove('hidden');
+  b.onclick = async () => {
+    b.textContent = 'Aktualisiere …';
+    try { await saveMeta(); } catch { /* */ }
+    location.reload();
+  };
+}
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('./sw.js').then((reg) => {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) showUpdateBanner(); });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
     reg.addEventListener('updatefound', () => {
       const w = reg.installing;
       w && w.addEventListener('statechange', () => {
-        if (w.state === 'installed' && navigator.serviceWorker.controller) ui.toast('Update installiert – App neu öffnen, um es zu nutzen', 5000);
+        if ((w.state === 'installed' || w.state === 'activated') && hadController) showUpdateBanner();
       });
     });
+    // Beim Zurückkehren in die App und alle 30 Minuten nach Updates schauen
+    const check = () => { if (navigator.onLine !== false) reg.update().catch(() => {}); };
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+    setInterval(check, 30 * 60 * 1000);
+    check();
   }).catch((err) => console.warn('SW', err));
+  // Versionsnummer für das Menü
+  fetch('./sw.js', { cache: 'no-store' }).then((r) => r.text()).then((t) => {
+    const m = t.match(/VERSION = '([^']+)'/);
+    if (m) S.version = m[1];
+  }).catch(() => {
+    caches.keys().then((k) => { const c = k.find((x) => x.startsWith('pdftool-')); if (c) S.version = c.slice(8); }).catch(() => {});
+  });
 }

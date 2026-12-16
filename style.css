@@ -207,3 +207,10 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
 .slots.more-r { -webkit-mask-image: linear-gradient(to right, #000 85%, transparent); mask-image: linear-gradient(to right, #000 85%, transparent); }
 .slots.more-l.more-r { -webkit-mask-image: linear-gradient(to right, transparent, #000 10%, #000 85%, transparent); mask-image: linear-gradient(to right, transparent, #000 10%, #000 85%, transparent); }
 .slots.more-l:not(.more-r) { -webkit-mask-image: linear-gradient(to right, transparent, #000 15%); mask-image: linear-gradient(to right, transparent, #000 15%); }
+
+/* ---------- Update-Hinweis */
+.update {
+  position: fixed; left: 50%; top: calc(70px + env(safe-area-inset-top, 0px)); transform: translateX(-50%); z-index: 80;
+  border: 0; background: #3d8bfd; color: #fff; font-weight: 700; padding: 12px 18px; border-radius: 14px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.35); cursor: pointer;
+}
