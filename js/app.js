@@ -551,6 +551,19 @@ export function clearSelection() {
   ui && ui.refresh();
 }
 
+// Antippen mit dem Lasso: Objekt unter dem Stift auswählen (Text bevorzugt)
+function tapSelect(dx, dy) {
+  const p = pageAt(dx, dy);
+  if (p < 0) return;
+  const [ox, oy] = pageOff(p);
+  const x = dx - ox, y = dy - oy;
+  const t = textAt(p, x, y);
+  if (t) { setSelection([{ p, it: t }]); return; }
+  const r = pxToPage(10);
+  const list = S.ann[p];
+  for (let i = list.length - 1; i >= 0; i--) if (hit(list[i], x, y, r)) { setSelection([{ p, it: list[i] }]); return; }
+}
+
 function selectInPolygon(poly) {
   const xs = poly.filter((_, i) => i % 2 === 0), ys = poly.filter((_, i) => i % 2 === 1);
   const R = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
@@ -915,24 +928,41 @@ function startText(e, sx, sy, slot) {
 }
 async function endText(d) {
   if (dist(d.sx0, d.sy0, d.sx, d.sy) > 12) return;
-  const list = S.ann[d.p];
-  let existing = null;
-  for (let i = list.length - 1; i >= 0; i--) if (hitText(list[i], d.lx, d.ly)) { existing = list[i]; break; }
+  const existing = textAt(d.p, d.lx, d.ly);
+  if (existing) { await editText(d.p, existing); return; }
   const sl = d.slot;
-  const res = await ui.textDialog(existing
-    ? { text: existing.text, fs: existing.fs, r: existing.r || 0, c: existing.c, edit: true }
-    : { text: '', fs: sl.fs || mm2pt(3.5) / 0.718, r: 0, c: sl.c || '#000000', edit: false });
+  const res = await ui.textDialog({ text: '', fs: sl.fs || mm2pt(3.5) / 0.718, r: 0, c: sl.c || '#000000', edit: false });
   if (!res) return;
-  if (existing) {
-    pushUndo();
-    const cur = S.ann[d.p];
-    if (res.del || !res.text.trim()) S.ann[d.p] = cur.filter((it) => it !== existing);
-    else S.ann[d.p] = cur.map((it) => (it === existing ? { ...existing, text: res.text, fs: res.fs, r: res.r, c: res.c } : it));
-    changed();
-  } else if (res.text.trim()) {
+  if (res.text.trim()) {
     addItem(d.p, { t: 'x', x: round3(d.lx), y: round3(d.ly), fs: res.fs, c: res.c, r: res.r, text: res.text });
   }
   ui.rememberText(res);
+}
+
+function textAt(p, x, y) {
+  const list = S.ann[p];
+  const pad = pxToPage(10);
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].t === 'x' && hitText(list[i], x, y, pad)) return list[i];
+  return null;
+}
+async function editText(p, existing) {
+  const res = await ui.textDialog({ text: existing.text, fs: existing.fs, r: existing.r || 0, c: existing.c, edit: true });
+  if (!res) return;
+  pushUndo();
+  const cur = S.ann[p];
+  let neu = null;
+  if (res.del || !res.text.trim()) S.ann[p] = cur.filter((it) => it !== existing);
+  else {
+    neu = { ...existing, text: res.text, fs: res.fs, r: res.r, c: res.c };
+    S.ann[p] = cur.map((it) => (it === existing ? neu : it));
+  }
+  if (S.sel) setSelection(neu ? [{ p, it: neu }] : []);
+  changed();
+}
+export function editSelectedText() {
+  if (!S.sel || S.sel.refs.length !== 1 || S.sel.refs[0].it.t !== 'x') return;
+  const r = S.sel.refs[0];
+  editText(r.p, r.it);
 }
 
 // Radierer
@@ -1079,7 +1109,10 @@ function endAction() {
   if (d.type === 'pen') endPen(d);
   else if (d.type === 'text') endText(d);
   else if (d.type === 'erase') { if (d.changed) changed(); }
-  else if (d.type === 'lasso') { if (d.pts.length >= 6) selectInPolygon(d.pts); }
+  else if (d.type === 'lasso') {
+    if (d.pts.length >= 6) selectInPolygon(d.pts);
+    else tapSelect(d.pts[0], d.pts[1]);
+  }
   else if (d.type === 'area') {
     if (d.r && (d.r[2] - d.r[0]) > pxToPage(6) && (d.r[3] - d.r[1]) > pxToPage(6)) S.area = { p: d.p, r: d.r };
     ui.refresh();
@@ -1408,7 +1441,7 @@ async function restore() {
 // ---------------------------------------------------------------- Start
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
-  copyArea, copyAreaAsImage, cancelArea, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
+  copyArea, copyAreaAsImage, cancelArea, editSelectedText, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,
   isDragging: () => !!drag,
 };

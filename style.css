@@ -176,3 +176,5 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
 .dlg .cdot { width: 30px; height: 30px; border-radius: 50%; border: 2px solid #ccd2d9; padding: 0; cursor: pointer; }
 .dlg .cdot.on { outline: 3px solid var(--accent); outline-offset: 2px; }
 .dlg .btns .dangerb { color: #c62828; margin-right: auto; }
+
+.floatbar .accent { color: #8ab8ff; font-weight: 600; }

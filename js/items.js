@@ -193,7 +193,14 @@ function inPoly4(x, y, c) {
   }
   return inside;
 }
-export function hitText(it, x, y) { return it.t === 'x' && inPoly4(x, y, textCorners(it)); }
+export function hitText(it, x, y, pad = 0) {
+  if (it.t !== 'x') return false;
+  if (!pad) return inPoly4(x, y, textCorners(it));
+  const [w, h] = textBoxLocal(it);
+  const a = ((it.r || 0) * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
+  const lx = (x - it.x) * c + (y - it.y) * s, ly = -(x - it.x) * s + (y - it.y) * c;
+  return lx >= -pad && lx <= w + pad && ly >= -pad && ly <= h + pad;
+}
 
 export function hit(it, x, y, r) {
   if (it.t === 'x') return hitText(it, x, y);

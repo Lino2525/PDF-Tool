@@ -355,7 +355,7 @@ export function initUI(app) {
         <button data-a="close" class="danger"><span>Dokument schließen</span></button>
       </div>
       <div class="hint">Läuft komplett offline. PDFs und Zeichnungen bleiben auf diesem Gerät.<br>
-      Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
+      Text ändern: mit Text-Werkzeug oder Lasso auf den Text tippen.<br>Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
     el.querySelectorAll('[data-s]').forEach((c) => (c.onchange = () => { st[c.dataset.s] = c.checked; app.saveSettings(); app.invalidate('all'); }));
     el.querySelectorAll('[data-f]').forEach((b) => (b.onclick = () => {
       st.fingerDraw = b.dataset.f; app.saveSettings();
@@ -386,7 +386,7 @@ export function initUI(app) {
 
   // ------------------------------------------------------------ Schwebende Leisten (Auswahl / Bereich)
   const selbar = $('selbar'), areabar = $('areabar');
-  selbar.innerHTML = `<button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button>
+  selbar.innerHTML = `<button data-a="edit" class="accent">Text bearbeiten</button><button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button>
     <button data-a="color" title="Farbe des aktuellen Stifts übernehmen"><span class="dot"></span>Farbe</button>
     <button data-a="width" title="Stärke des aktuellen Stifts übernehmen">Stärke</button>
     <button data-a="fill" title="Geschlossene Formen füllen">Füllung</button><button data-a="del" class="danger">Löschen</button>`;
@@ -399,6 +399,7 @@ export function initUI(app) {
     if (a === 'color' && p) app.restyleSelection({ c: p.c });
     if (a === 'width' && p) app.restyleSelection({ w: p.w });
     if (a === 'fill') openFillPopover(b);
+    if (a === 'edit') app.editSelectedText();
   }));
   let lastFa = 1;
   function openFillPopover(anchor) {
@@ -448,6 +449,13 @@ export function initUI(app) {
       const b = S.sel.bbox;
       const box = screenBox([[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(([x, y]) => app.docToScreen(x, y)));
       const p = penSlot();
+      const onlyText = S.sel.refs.length === 1 && S.sel.refs[0].it.t === 'x';
+      const anyText = S.sel.refs.some((r) => r.it.t === 'x');
+      const allText = S.sel.refs.every((r) => r.it.t === 'x');
+      selbar.querySelector('[data-a=edit]').classList.toggle('hidden', !onlyText);
+      selbar.querySelector('[data-a=width]').classList.toggle('hidden', allText);
+      selbar.querySelector('[data-a=fill]').classList.toggle('hidden', allText);
+      void anyText;
       const dot = selbar.querySelector('.dot');
       if (dot && p) dot.style.background = p.c;
       placeBar(selbar, ...box);
