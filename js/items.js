@@ -435,6 +435,119 @@ export function clipItemToPoly(it, poly, segLen) {
   return parts.map((pts) => ({ t: 's', pts: pts.map(round3), w: it.w, c: it.c, k: it.k, p: 1 }));
 }
 
+// ---------- Bearbeitbare Formen (Griffpunkte)
+// Gerade Linien, Linienzüge, Vielecke, Rechtecke, Kreise, Bögen und Messungen
+export function isEditable(it) {
+  if (it.t === 'm' || it.t === 'c' || it.t === 'a') return true;
+  return it.t === 's' && (it.pts.length === 4 || !!it.p || !!it.z);
+}
+function verts(it) {
+  const p = it.pts, V = [];
+  for (let i = 0; i < p.length; i += 2) V.push([p[i], p[i + 1]]);
+  if (it.z && V.length > 2) { const a = V[0], b = V[V.length - 1]; if (a[0] === b[0] && a[1] === b[1]) V.pop(); }
+  return V;
+}
+export function isRect(it) {
+  if (it.t !== 's' || !it.z) return false;
+  const V = verts(it);
+  if (V.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    const a = V[(i + 3) % 4], b = V[i], c = V[(i + 1) % 4];
+    const ux = a[0] - b[0], uy = a[1] - b[1], vx = c[0] - b[0], vy = c[1] - b[1];
+    const cos = (ux * vx + uy * vy) / (Math.hypot(ux, uy) * Math.hypot(vx, vy) || 1);
+    if (Math.abs(cos) > 0.01) return false;
+  }
+  return true;
+}
+// [x, y, key]
+export function handlesOf(it) {
+  if (it.t === 'm') return [[it.x0, it.y0, 'h0'], [it.x1, it.y1, 'h1']];
+  if (it.t === 'c') return [[it.cx, it.cy, 'c'], [it.cx + it.r, it.cy, 'r']];
+  if (it.t === 'a') {
+    const am = it.a0 + it.da / 2;
+    return [
+      [it.cx + it.r * Math.cos(it.a0), it.cy + it.r * Math.sin(it.a0), 'as'],
+      [it.cx + it.r * Math.cos(it.a0 + it.da), it.cy + it.r * Math.sin(it.a0 + it.da), 'ae'],
+      [it.cx + it.r * Math.cos(am), it.cy + it.r * Math.sin(am), 'ar'],
+    ];
+  }
+  if (it.t === 's') return verts(it).map(([x, y], i) => [x, y, 'v' + i]);
+  return [];
+}
+// Fangpunkte anderer Objekte (Ecken, Endpunkte, Mittelpunkte)
+export function keyPoints(it) {
+  if (it.t === 'm') return [[it.x0, it.y0], [it.x1, it.y1]];
+  if (it.t === 'c') return [[it.cx, it.cy]];
+  if (it.t === 'a') return handlesOf(it).slice(0, 2).map(([x, y]) => [x, y]).concat([[it.cx, it.cy]]);
+  if (it.t === 's' && isEditable(it)) return verts(it);
+  return [];
+}
+// Nachbarpunkt (für Winkelfang beim Ziehen)
+export function handleNeighbor(it, key) {
+  if (it.t === 'm') return key === 'h0' ? [it.x1, it.y1] : [it.x0, it.y0];
+  if (it.t === 's' && key[0] === 'v' && !isRect(it)) {
+    const V = verts(it), i = +key.slice(1);
+    if (V.length === 2 || (!it.z && i === 0)) return V[i === 0 ? 1 : 0];
+    return V[(i - 1 + V.length) % V.length];
+  }
+  return null;
+}
+export function applyHandle(it, key, x, y) {
+  if (it.t === 'm') return key === 'h0' ? { ...it, x0: x, y0: y } : { ...it, x1: x, y1: y };
+  if (it.t === 'c') return key === 'c' ? { ...it, cx: x, cy: y } : { ...it, r: Math.max(0.5, dist(it.cx, it.cy, x, y)) };
+  if (it.t === 'a') {
+    const ang = Math.atan2(y - it.cy, x - it.cx);
+    const norm = (d) => { while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return d; };
+    if (key === 'ar') return { ...it, r: Math.max(0.5, dist(it.cx, it.cy, x, y)) };
+    if (key === 'as') {
+      const end = it.a0 + it.da;
+      let da = norm(end - ang);
+      if (Math.sign(da) !== Math.sign(it.da) && Math.abs(it.da) > Math.PI / 2) da += Math.sign(it.da) * 2 * Math.PI;
+      return { ...it, a0: ang, da };
+    }
+    let da = norm(ang - it.a0);
+    if (Math.sign(da) !== Math.sign(it.da) && Math.abs(it.da) > Math.PI / 2) da += Math.sign(it.da) * 2 * Math.PI;
+    return { ...it, da };
+  }
+  if (it.t === 's') {
+    const V = verts(it), i = +key.slice(1);
+    if (isRect(it)) {
+      // Rechteck bleibt Rechteck: gegenüberliegende Ecke fest, Seiten parallel
+      const o = V[(i + 2) % 4];
+      const u = [V[1][0] - V[0][0], V[1][1] - V[0][1]], w = [V[3][0] - V[0][0], V[3][1] - V[0][1]];
+      const lu = Math.hypot(...u) || 1, lw = Math.hypot(...w) || 1;
+      const U = [u[0] / lu, u[1] / lu], W = [w[0] / lw, w[1] / lw];
+      const loc = (P) => [(P[0] - o[0]) * U[0] + (P[1] - o[1]) * U[1], (P[0] - o[0]) * W[0] + (P[1] - o[1]) * W[1]];
+      const [na, nb] = loc([x, y]);
+      const N = V.map((P) => {
+        const [a, b] = loc(P);
+        const A = Math.abs(a) > 1e-6 ? na : 0, B = Math.abs(b) > 1e-6 ? nb : 0;
+        return [o[0] + A * U[0] + B * W[0], o[1] + A * U[1] + B * W[1]];
+      });
+      return { ...it, pts: N.flat().map(round3) };
+    }
+    V[i] = [x, y];
+    return { ...it, pts: V.flat().map(round3) };
+  }
+  return it;
+}
+export function shapeInfo(it) {
+  const f = (v) => v.toFixed(1).replace('.', ',');
+  const mm = (pt) => (pt * 25.4) / 72;
+  if (it.t === 'c') return `Ø ${f(mm(it.r * 2))} mm`;
+  if (it.t === 'a') return `R ${f(mm(it.r))} mm · ${f(Math.abs(it.da) * 180 / Math.PI)}°`;
+  if (it.t === 's') {
+    const V = verts(it);
+    if (isRect(it)) return `${f(mm(dist(...V[0], ...V[1])))} × ${f(mm(dist(...V[1], ...V[2])))} mm`;
+    if (V.length === 2) {
+      let a = (-Math.atan2(V[1][1] - V[0][1], V[1][0] - V[0][0]) * 180) / Math.PI;
+      a = ((a % 360) + 360) % 360;
+      return `${f(mm(dist(...V[0], ...V[1])))} mm · ${f(a)}°`;
+    }
+  }
+  return '';
+}
+
 // Kompakte Serialisierung (3 Nachkommastellen)
 export function serialize(it) {
   const o = {};

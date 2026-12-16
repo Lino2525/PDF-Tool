@@ -10,7 +10,7 @@ import { exportPdf, blankPdf, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
 import { initUI } from './ui.js';
 import { loadStamps, getStamp, setStampListener, stampPayload, importPayload } from './stamps.js';
-import { setImageResolver, measureGeom } from './items.js';
+import { setImageResolver, measureGeom, isEditable, handlesOf, applyHandle, keyPoints, handleNeighbor, shapeInfo, canFill } from './items.js';
 
 const $ = (id) => document.getElementById(id);
 const GAP = 24;            // Abstand zwischen Seiten (pt)
@@ -450,18 +450,24 @@ function drawLive() {
         if (r.it.t === 'k') drawClip(x, r.it); else strokeItem(x, r.it, minW);
       }
     }
-    const mSel = singleMeasure();
+    const mSel = singleEditable();
     if (mSel) {
       const it = drag && drag.type === 'mhandle' ? drag.preview : mSel.it;
       if (drag && drag.type === 'mhandle') { x.setTransform(...pageMatrix(mSel.p)); strokeItem(x, it, minW); }
+      else if (!(drag && drag.type === 'seldrag')) {
+        // dezente Hervorhebung der ausgewählten Form
+        x.setTransform(...pageMatrix(mSel.p));
+        x.save(); x.globalAlpha = 0.35; strokeItem(x, { ...it, w: (it.w || 1) + 4 / S.view.s, f: undefined }, minW, '#1a73e8'); x.restore();
+      }
       x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
       const [ox, oy] = pageOff(mSel.p);
-      for (const [px, py] of [[it.x0, it.y0], [it.x1, it.y1]]) {
+      for (const [px, py, key] of handlesOf(it)) {
         const [hx, hy] = apply(mul(S.V, T), px + ox, py + oy);
+        const center = key === 'c';
         x.fillStyle = '#fff'; x.beginPath(); x.arc(hx, hy, 9, 0, Math.PI * 2); x.fill();
-        x.fillStyle = '#1a73e8'; x.beginPath(); x.arc(hx, hy, 6, 0, Math.PI * 2); x.fill();
+        x.fillStyle = center ? '#0b8043' : '#1a73e8'; x.beginPath(); x.arc(hx, hy, 6, 0, Math.PI * 2); x.fill();
       }
-      if (drag && drag.type === 'mhandle') label(x, drag.sx, drag.sy, measureGeom(it).str);
+      if (drag && drag.type === 'mhandle') label(x, drag.sx, drag.sy, it.t === 'm' ? measureGeom(it).str : shapeInfo(it));
     }
     const b = S.sel.bbox;
     if (!mSel) {
@@ -988,6 +994,16 @@ function endPen(d) {
   if (d.shape) it = penPreviewItem(d);
   else {
     if (!d.pts.length) return;
+    // Kurzes Antippen auf eine perfektionierte Form = auswählen statt Punkt setzen
+    const isTap = performance.now() - d.t0 < 350 && !d.side && (() => { for (let i = 2; i < d.pts.length; i += 2) if (dist(d.pts[0], d.pts[1], d.pts[i], d.pts[i + 1]) > pxToPage(4)) return false; return true; })();
+    if (isTap) {
+      const list = S.ann[d.p], r = pxToPage(12);
+      for (let i = list.length - 1; i >= 0; i--) {
+        const x = list[i];
+        if (isEditable(x) && x.t !== 'm' && (hit(x, d.pts[0], d.pts[1], r) || insideFilled(x, d.pts[0], d.pts[1]))) { setSelection([{ p: d.p, it: x }]); return; }
+      }
+      if (d.deselected) return; // Antippen hat nur die Auswahl aufgehoben
+    }
     let pts = d.side ? simplify(d.pts, pxToPage(0.05)) : simplify(d.pts, pxToPage(0.3));
     if (pts.length === 2) pts = [pts[0], pts[1], pts[0] + pxToPage(0.01), pts[1]];
     it = { t: 's', pts: pts.map(round3), w: d.slot.w, c: d.slot.c, k: d.slot.k };
@@ -1098,21 +1114,29 @@ function addMeasure(d) {
   addItem(d.p, it);
 }
 function startHandleDrag(e, sx, sy, which) {
-  const m = singleMeasure();
+  const m = singleEditable();
   drag = { type: 'mhandle', id: e.pointerId, ptype: e.pointerType, which, p: m.p, orig: m.it, preview: m.it, sx, sy };
   invalidate('ink');
+}
+// Fangen: Punkte anderer Objekte > Winkel 15° zum Nachbarpunkt > Raster
+function snapHandle(p, orig, key, lx, ly) {
+  const r = pxToPage(12);
+  let best = null, bd = r;
+  for (const it of S.ann[p]) {
+    if (it === orig) continue;
+    for (const [px, py] of keyPoints(it)) { const d = dist(lx, ly, px, py); if (d < bd) { bd = d; best = [px, py]; } }
+  }
+  if (best) return best;
+  const nb = handleNeighbor(orig, key);
+  if (nb) { const q = snapAngle(nb[0], nb[1], lx, ly); if (q[0] !== lx || q[1] !== ly) return q; }
+  return gridSnapPt(lx, ly);
 }
 function moveHandleDrag(sx, sy) {
   const d = drag;
   d.sx = sx; d.sy = sy;
   const [lx, ly] = localPt(sx, sy, d.p);
-  const o = d.orig;
-  const others = S.ann[d.p].filter((it) => it !== o);
-  const saved = S.ann[d.p];
-  S.ann[d.p] = others; // nicht am eigenen Punkt einrasten
-  const [x, y] = snapMeasurePt(d.p, lx, ly);
-  S.ann[d.p] = saved;
-  d.preview = d.which === 'h0' ? { ...o, x0: round3(x), y0: round3(y) } : { ...o, x1: round3(x), y1: round3(y) };
+  const [x, y] = snapHandle(d.p, d.orig, d.which, lx, ly);
+  d.preview = applyHandle(d.orig, d.which, round3(x), round3(y));
 }
 function endHandleDrag(d) {
   if (d.preview === d.orig) { invalidate('ink'); return; }
@@ -1221,15 +1245,22 @@ function eraseAt(sx, sy) {
 function singleMeasure() {
   return S.sel && S.sel.refs.length === 1 && S.sel.refs[0].it.t === 'm' ? S.sel.refs[0] : null;
 }
+function singleEditable() {
+  return S.sel && S.sel.refs.length === 1 && isEditable(S.sel.refs[0].it) ? S.sel.refs[0] : null;
+}
+function insideFilled(it, x, y) {
+  if (!it.f || !canFill(it)) return false;
+  if (it.t === 'c') return dist(x, y, it.cx, it.cy) <= it.r;
+  return pointInPoly(x, y, it.pts);
+}
 function selHitTest(sx, sy) {
   if (!S.sel) return null;
-  const m = singleMeasure();
+  const m = singleEditable();
   if (m) {
     const [ox, oy] = pageOff(m.p);
-    if (dist(sx, sy, ...docToScreen(m.it.x0 + ox, m.it.y0 + oy)) < 24) return 'h0';
-    if (dist(sx, sy, ...docToScreen(m.it.x1 + ox, m.it.y1 + oy)) < 24) return 'h1';
+    for (const [hx, hy, key] of handlesOf(m.it)) if (dist(sx, sy, ...docToScreen(hx + ox, hy + oy)) < 24) return 'H:' + key;
     const [dx, dy] = screenToDoc(sx, sy);
-    return hit(m.it, dx - ox, dy - oy, pxToPage(12)) ? 'move' : null;
+    return hit(m.it, dx - ox, dy - oy, pxToPage(12)) || insideFilled(m.it, dx - ox, dy - oy) ? 'move' : null;
   }
   const b = S.sel.bbox;
   const [hx, hy] = docToScreen(b[2], b[3]);
@@ -1304,15 +1335,17 @@ function startAction(e, sx, sy) {
   const slot = ui.activeSlot();
   // Auswahl hat Vorrang
   const sh = selHitTest(sx, sy);
-  if (sh === 'h0' || sh === 'h1') { startHandleDrag(e, sx, sy, sh); return; }
+  if (sh && sh.startsWith('H:')) { startHandleDrag(e, sx, sy, sh.slice(2)); return; }
   if (sh) { startSelDrag(e, sx, sy, sh); return; }
+  let deselected = false;
   if (S.sel) {
     clearSelection();
+    deselected = true;
     if (slot.type === 'stamp' || slot.type === 'measure') return; // Antippen daneben hebt nur die Auswahl auf
   }
   if (S.mPending && slot.type !== 'measure') { S.mPending = null; invalidate('live'); }
   if (S.area) cancelArea();
-  if (slot.type === 'pen') startPen(e, sx, sy, slot);
+  if (slot.type === 'pen') { startPen(e, sx, sy, slot); drag.deselected = deselected; }
   else if (slot.type === 'eraser') startErase(e, sx, sy, slot);
   else if (slot.type === 'lasso') startLasso(e, sx, sy);
   else if (slot.type === 'area') startArea(e, sx, sy);
