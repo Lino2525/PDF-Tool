@@ -1,6 +1,7 @@
 // Oberfläche: anpassbare Werkzeugleiste, Strichstärke, Menüs, Dialoge
 import { mm2pt, pt2mm } from './geom.js';
 import { lsGet, lsSet } from './store.js';
+import { stampList, getStamp, addStampFile, removeStamp } from './stamps.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -19,6 +20,8 @@ const ICON = {
   menu: '<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>',
   paste: '<rect x="5.5" y="4.5" width="13" height="16.5" rx="2"/><path d="M9 4.5V3h6v1.5"/><path d="M9 11h6M9 15h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  measure: '<path d="M3 15l12-12 6 6-12 12z"/><path d="M7 11l2 2M10 8l1.5 1.5M13 5l2 2"/><path d="M3 21h4M3 19v4" stroke-width="1.4"/>',
+  stamp: '<path d="M9 3h6l-1 7h-4z"/><path d="M4 14a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3H4z"/><path d="M5 21h14"/>',
   text: '<path d="M5 6V4.5h14V6"/><path d="M12 4.5v15"/><path d="M9 19.5h6"/>',
   fill: '<path d="M4 11l7-7 7 7-7 7z"/><path d="M4 11h14"/><path d="M20 15s1.5 2 1.5 3a1.5 1.5 0 0 1-3 0c0-1 1.5-3 1.5-3z"/>',
 };
@@ -27,7 +30,7 @@ const svg = (name, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="
 const COLORS = ['#000000', '#5f6368', '#1f5fd6', '#0b8043', '#d32f2f', '#e8710a', '#8e24aa', '#00838f', '#ffd400', '#7cb342', '#f06292', '#ffffff'];
 const ISO = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 const KIND_LABEL = { solid: 'Linie', dash: 'Strich', dashdot: 'Strichpunkt', marker: 'Marker' };
-const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text' };
+const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text', measure: 'Messen', stamp: 'Stempel' };
 const TEXT_H = [2.5, 3.5, 5, 7, 10]; // ISO 3098 Schrifthöhen (mm)
 const CAP = 0.718; // Versalhöhe Helvetica
 const fsFromH = (h) => mm2pt(h) / CAP;
@@ -53,6 +56,8 @@ function defaultSlots() {
     { id: newId(), type: 'lasso' },
     { id: newId(), type: 'area' },
     { id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) },
+    { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) },
+    { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 },
   ];
 }
 
@@ -66,6 +71,12 @@ export function initUI(app) {
   if (!lsGet('mig2', false)) {
     if (!slots.some((s) => s.type === 'text')) slots.push({ id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) });
     lsSet('mig2', true);
+    lsSet('slots', slots);
+  }
+  if (!lsGet('mig3', false)) {
+    if (!slots.some((s) => s.type === 'measure')) slots.push({ id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) });
+    if (!slots.some((s) => s.type === 'stamp')) slots.push({ id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 });
+    lsSet('mig3', true);
     lsSet('slots', slots);
   }
 
@@ -121,6 +132,14 @@ export function initUI(app) {
       return `${svg('text', 'class="ic"')}<svg class="sw" viewBox="0 0 30 8"><line x1="6" y1="4" x2="24" y2="4" stroke="${s.c}" stroke-width="3" stroke-linecap="round"/></svg>
         <span class="wl">${fmtMm(hFromFs(s.fs || fsFromH(3.5)))}</span>`;
     }
+    if (s.type === 'measure') {
+      return `${svg('measure', 'class="ic"')}<svg class="sw" viewBox="0 0 30 8"><line x1="3" y1="4" x2="27" y2="4" stroke="${s.c}" stroke-width="1.6"/><line x1="3" y1="1" x2="3" y2="7" stroke="${s.c}" stroke-width="1.6"/><line x1="27" y1="1" x2="27" y2="7" stroke="${s.c}" stroke-width="1.6"/></svg>
+        <span class="wl">${app.scaleText() || '1:?'}</span>`;
+    }
+    if (s.type === 'stamp') {
+      const st = getStamp(s.sid);
+      return st && st.img ? `<img class="stth" src="${st.img.src}" alt=""><span class="wl">${Math.round(s.wmm || 60)} mm</span>` : svg('stamp', 'class="ic"');
+    }
     return svg(s.type === 'area' ? 'area' : s.type, 'class="ic"');
   }
 
@@ -134,10 +153,13 @@ export function initUI(app) {
       b.innerHTML = slotIcon(s);
       b.onclick = () => {
         if (activeId === s.id) { openSlotEditor(s, b); return; }
+        const prev = activeSlot();
         activeId = s.id;
         if (s.type === 'pen') lastPenId = s.id;
         saveSlots();
         closePopovers();
+        if (prev.type === 'measure' && s.type !== 'measure') app.cancelMeasure();
+        if (s.type === 'measure' && S.doc && !app.scaleIsSet()) setTimeout(() => app.openScaleDialog(), 50);
         if (s.type !== 'lasso' && S.sel) app.clearSelection();
         refresh();
       };
@@ -212,9 +234,10 @@ export function initUI(app) {
     let left = Math.min(Math.max(8, r.left + r.width / 2 - pw / 2), window.innerWidth - pw - 8);
     pop.style.left = left + 'px';
     pop.style.top = (r.bottom + 8) + 'px';
+    selbar.classList.add('hidden');
     return pop;
   }
-  function closePopovers() { pop.classList.add('hidden'); pop.innerHTML = ''; }
+  function closePopovers() { pop.classList.add('hidden'); pop.innerHTML = ''; app.invalidate('live'); }
   document.addEventListener('pointerdown', (e) => {
     if (pop.classList.contains('hidden')) return;
     if (pop.contains(e.target) || e.target.closest('#topbar') || e.target.closest('#selbar') || e.target.closest('#stage')) return;
@@ -246,6 +269,24 @@ export function initUI(app) {
         <div class="pt small">Schrifthöhe (mm)</div>
         <div class="row chips">${TEXT_H.map((v) => `<button class="chip${Math.abs(h - v) < 0.01 ? ' on' : ''}" data-th="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
         <div class="hint">Mit dem Text-Werkzeug auf die Seite tippen, um Text zu setzen. Auf vorhandenen Text tippen, um ihn zu ändern.</div>`;
+    }
+    if (s.type === 'measure') {
+      html += `<button class="wide" data-scale="1">Maßstab: <b>${app.scaleText()}</b> – ändern …</button>
+        <div class="row colors">${COLORS.map((c) => `<button class="col${s.c === c ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>
+        <div class="pt small">Linienstärke (mm)</div>
+        <div class="row chips">${[0.13, 0.18, 0.25, 0.35, 0.5].map((v) => `<button class="chip${Math.abs(pt2mm(s.w) - v) < 0.001 ? ' on' : ''}" data-mw="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
+        <div class="pt small">Schrifthöhe (mm)</div>
+        <div class="row chips">${TEXT_H.map((v) => `<button class="chip${Math.abs(hFromFs(s.fs) - v) < 0.01 ? ' on' : ''}" data-th="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
+        <div class="hint">Erster Tipp = Startpunkt, zweiter Tipp = Endpunkt (oder in einem Zug ziehen). Messung antippen → blaue Punkte verschieben. Punkte rasten an anderen Messpunkten ein.</div>`;
+    }
+    if (s.type === 'stamp') {
+      const list = stampList();
+      html += `<div class="stgrid">${list.map((st) => `<div class="stcell${st.id === s.sid ? ' on' : ''}" data-sid="${st.id}">
+          ${st.img ? `<img src="${st.img.src}" alt="">` : ''}<span>${esc(st.name)}</span>${st.builtin ? '' : `<button class="stdel" data-del="${st.id}" title="Entfernen">×</button>`}</div>`).join('')}</div>
+        <label class="wide filebtn">+ Eigenen Stempel hinzufügen (PNG/JPG)<input type="file" accept="image/png,image/jpeg,image/*" hidden></label>
+        <div class="pt small">Breite beim Setzen</div>
+        <div class="row"><input id="stW" type="range" min="10" max="250" value="${Math.round(s.wmm || 60)}"><span id="stWv" class="val">${Math.round(s.wmm || 60)} mm</span></div>
+        <div class="hint">Auf die Seite tippen = Stempel setzen. Gesetzten Stempel antippen = auswählen, dann verschieben oder am blauen Punkt größer/kleiner ziehen. Tipp: PNG mit transparentem Hintergrund verwenden.</div>`;
     }
     if (s.type === 'eraser') {
       html += `<div class="row seg"><button data-m="part" class="${s.mode !== 'stroke' ? 'on' : ''}">Teilweise</button><button data-m="stroke" class="${s.mode === 'stroke' ? 'on' : ''}">Ganzer Strich</button></div>
@@ -288,6 +329,28 @@ export function initUI(app) {
     const pFa = el.querySelector('#pFa');
     if (pFa) pFa.oninput = () => { s.fa = +pFa.value / 100; el.querySelector('#pFav').textContent = pFa.value + ' %'; saveSlots(); renderSlotsSoon(); };
     el.querySelectorAll('[data-th]').forEach((b) => (b.onclick = () => { s.fs = fsFromH(+b.dataset.th); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
+    const sb = el.querySelector('[data-scale]');
+    if (sb) sb.onclick = () => { closePopovers(); app.openScaleDialog(); };
+    el.querySelectorAll('[data-mw]').forEach((b) => (b.onclick = () => { s.w = mm2pt(+b.dataset.mw); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
+    el.querySelectorAll('[data-sid]').forEach((c) => (c.onclick = (ev) => {
+      if (ev.target.closest('[data-del]')) return;
+      s.sid = c.dataset.sid; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s));
+    }));
+    el.querySelectorAll('[data-del]').forEach((b) => (b.onclick = async () => {
+      if (!(await confirm('Diesen Stempel aus der Bibliothek entfernen? Bereits gesetzte Stempel in exportierten PDFs bleiben erhalten.', 'Entfernen', 'Abbrechen'))) return;
+      await removeStamp(b.dataset.del);
+      if (s.sid === b.dataset.del) s.sid = 'entwurf';
+      saveSlots(); refresh();
+    }));
+    const sf = el.querySelector('.filebtn input');
+    if (sf) sf.onchange = async () => {
+      const f = sf.files && sf.files[0];
+      if (!f) return;
+      try { const st = await addStampFile(f); s.sid = st.id; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); toast('Stempel hinzugefügt'); }
+      catch (err) { alert('Bild konnte nicht hinzugefügt werden: ' + err.message); }
+    };
+    const stW = el.querySelector('#stW');
+    if (stW) stW.oninput = () => { s.wmm = +stW.value; el.querySelector('#stWv').textContent = stW.value + ' mm'; saveSlots(); renderSlotsSoon(); };
     const es = el.querySelector('#eSize');
     if (es) es.oninput = () => { s.size = +es.value; el.querySelector('#eSizeV').textContent = es.value; saveSlots(); };
     el.querySelectorAll('[data-a]').forEach((b) => (b.onclick = () => {
@@ -311,13 +374,15 @@ export function initUI(app) {
 
   function openAddMenu(anchor) {
     const el = openPopover(anchor, `<div class="pt">Werkzeug hinzufügen</div>
-      <div class="list">${['pen', 'eraser', 'lasso', 'area', 'text'].map((t) => `<button data-t="${t}">${svg(t === 'area' ? 'area' : t)}<span>${TYPE_LABEL[t]}</span></button>`).join('')}</div>`);
+      <div class="list">${['pen', 'eraser', 'lasso', 'area', 'text', 'measure', 'stamp'].map((t) => `<button data-t="${t}">${svg(t === 'area' ? 'area' : t)}<span>${TYPE_LABEL[t]}</span></button>`).join('')}</div>`);
     el.querySelectorAll('[data-t]').forEach((b) => (b.onclick = () => {
       const t = b.dataset.t;
       const p = penSlot();
       const s = t === 'pen' ? { id: newId(), type: 'pen', k: 'solid', c: p ? p.c : '#000000', w: p ? p.w : mm2pt(0.35) }
         : t === 'eraser' ? { id: newId(), type: 'eraser', mode: 'part', size: 12 }
-          : t === 'text' ? { id: newId(), type: 'text', c: p ? p.c : '#000000', fs: fsFromH(3.5) } : { id: newId(), type: t };
+          : t === 'text' ? { id: newId(), type: 'text', c: p ? p.c : '#000000', fs: fsFromH(3.5) }
+            : t === 'measure' ? { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) }
+              : t === 'stamp' ? { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 } : { id: newId(), type: t };
       slots.push(s);
       activeId = s.id;
       if (t === 'pen') lastPenId = s.id;
@@ -355,7 +420,7 @@ export function initUI(app) {
         <button data-a="close" class="danger"><span>Dokument schließen</span></button>
       </div>
       <div class="hint">Läuft komplett offline. PDFs und Zeichnungen bleiben auf diesem Gerät.<br>
-      Text ändern: mit Text-Werkzeug oder Lasso auf den Text tippen.<br>Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
+      Text ändern: mit Text-Werkzeug oder Lasso auf den Text tippen.<br>Messen: Messwerkzeug erneut antippen = Maßstab festlegen.<br>Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
     el.querySelectorAll('[data-s]').forEach((c) => (c.onchange = () => { st[c.dataset.s] = c.checked; app.saveSettings(); app.invalidate('all'); }));
     el.querySelectorAll('[data-f]').forEach((b) => (b.onclick = () => {
       st.fingerDraw = b.dataset.f; app.saveSettings();
@@ -386,7 +451,7 @@ export function initUI(app) {
 
   // ------------------------------------------------------------ Schwebende Leisten (Auswahl / Bereich)
   const selbar = $('selbar'), areabar = $('areabar');
-  selbar.innerHTML = `<button data-a="edit" class="accent">Text bearbeiten</button><button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button>
+  selbar.innerHTML = `<button data-a="edit" class="accent">Text bearbeiten</button><button data-a="calib" class="accent" title="Maßstab aus dieser Strecke berechnen">Maßstab kalibrieren</button><button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button>
     <button data-a="color" title="Farbe des aktuellen Stifts übernehmen"><span class="dot"></span>Farbe</button>
     <button data-a="width" title="Stärke des aktuellen Stifts übernehmen">Stärke</button>
     <button data-a="fill" title="Geschlossene Formen füllen">Füllung</button><button data-a="del" class="danger">Löschen</button>`;
@@ -400,6 +465,7 @@ export function initUI(app) {
     if (a === 'width' && p) app.restyleSelection({ w: p.w });
     if (a === 'fill') openFillPopover(b);
     if (a === 'edit') app.editSelectedText();
+    if (a === 'calib') app.calibrateSelected();
   }));
   let lastFa = 1;
   function openFillPopover(anchor) {
@@ -445,7 +511,8 @@ export function initUI(app) {
     return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
   }
   function positionBars(drag) {
-    if (S.sel && !drag) {
+    const popOpen = !pop.classList.contains('hidden');
+    if (S.sel && !drag && !popOpen) {
       const b = S.sel.bbox;
       const box = screenBox([[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(([x, y]) => app.docToScreen(x, y)));
       const p = penSlot();
@@ -453,8 +520,15 @@ export function initUI(app) {
       const anyText = S.sel.refs.some((r) => r.it.t === 'x');
       const allText = S.sel.refs.every((r) => r.it.t === 'x');
       selbar.querySelector('[data-a=edit]').classList.toggle('hidden', !onlyText);
-      selbar.querySelector('[data-a=width]').classList.toggle('hidden', allText);
-      selbar.querySelector('[data-a=fill]').classList.toggle('hidden', allText);
+      const kinds = new Set(S.sel.refs.map((r) => r.it.t));
+      const onlyMeasure = S.sel.refs.length === 1 && S.sel.refs[0].it.t === 'm';
+      const canW = [...kinds].some((k) => k === 's' || k === 'c' || k === 'a' || k === 'm');
+      const canFillAny = S.sel.refs.some((r) => r.it.t === 'c' || (r.it.t === 's' && r.it.z));
+      const canColor = [...kinds].some((k) => k !== 'i' && k !== 'k');
+      selbar.querySelector('[data-a=calib]').classList.toggle('hidden', !onlyMeasure);
+      selbar.querySelector('[data-a=width]').classList.toggle('hidden', allText || !canW);
+      selbar.querySelector('[data-a=fill]').classList.toggle('hidden', !canFillAny);
+      selbar.querySelector('[data-a=color]').classList.toggle('hidden', !canColor);
       void anyText;
       const dot = selbar.querySelector('.dot');
       if (dot && p) dot.style.background = p.c;
@@ -567,6 +641,42 @@ export function initUI(app) {
       setTimeout(() => ta.focus(), 60);
     });
   }
+  function scaleDialog(o) {
+    return new Promise((resolve) => {
+      let u = o.u || 'm', dec = o.dec == null ? 2 : o.dec;
+      const COMMON = [1, 10, 20, 25, 50, 100, 200, 250, 500, 1000];
+      dlg.innerHTML = `<div class="box text">
+        <p><b>Maßstab festlegen</b></p>
+        <div class="trow"><span>Maßstab</span><b style="font-size:18px">1 :</b>
+          <input class="num big" type="number" inputmode="decimal" step="any" min="0.001" value="${o.den}"></div>
+        <div class="trow"><span></span>${COMMON.map((v) => `<button class="chip" data-den="${v}">1:${v}</button>`).join('')}</div>
+        <div class="trow"><span>Einheit</span>${['mm', 'cm', 'm'].map((x) => `<button class="chip" data-u="${x}">${x}</button>`).join('')}</div>
+        <div class="trow"><span>Stellen</span>${[0, 1, 2, 3].map((x) => `<button class="chip" data-dec="${x}">${x === 0 ? '0' : '0,' + '0'.repeat(x)}</button>`).join('')}</div>
+        ${o.pages > 1 ? '<label class="trow"><span>Seiten</span><input type="checkbox" class="all" checked style="width:22px;height:22px;margin:0"> für alle Seiten übernehmen</label>' : ''}
+        <p class="hint2">Unbekannter Maßstab (z. B. Scan)? Messe eine bekannte Strecke, wähle sie aus und tippe auf „Maßstab kalibrieren“.</p>
+        <div class="btns"><button data-a="cancel">Abbrechen</button><button data-a="ok" class="primary">Übernehmen</button></div></div>`;
+      dlg.classList.remove('hidden');
+      const num = dlg.querySelector('.num');
+      const mark = () => {
+        dlg.querySelectorAll('[data-den]').forEach((b) => b.classList.toggle('on', +b.dataset.den === parseFloat(String(num.value).replace(',', '.'))));
+        dlg.querySelectorAll('[data-u]').forEach((b) => b.classList.toggle('on', b.dataset.u === u));
+        dlg.querySelectorAll('[data-dec]').forEach((b) => b.classList.toggle('on', +b.dataset.dec === dec));
+      };
+      mark();
+      num.oninput = mark;
+      dlg.querySelectorAll('[data-den]').forEach((b) => (b.onclick = () => { num.value = b.dataset.den; mark(); }));
+      dlg.querySelectorAll('[data-u]').forEach((b) => (b.onclick = () => { u = b.dataset.u; mark(); }));
+      dlg.querySelectorAll('[data-dec]').forEach((b) => (b.onclick = () => { dec = +b.dataset.dec; mark(); }));
+      const done = (v) => { dlg.classList.add('hidden'); resolve(v); };
+      dlg.querySelector('[data-a=cancel]').onclick = () => done(null);
+      dlg.querySelector('[data-a=ok]').onclick = () => {
+        const den = parseFloat(String(num.value).replace(',', '.'));
+        if (!(den > 0)) { num.focus(); return; }
+        const all = dlg.querySelector('.all');
+        done({ den, u, dec, all: all ? all.checked : true });
+      };
+    });
+  }
   function rememberText(res) {
     const t = activeSlot();
     if (t.type === 'text' && res && !res.del) { t.fs = res.fs; t.c = res.c; saveSlots(); renderSlotsSoon(); }
@@ -604,5 +714,5 @@ export function initUI(app) {
     app.invalidate('live');
   }
 
-  return { activeSlot, refresh, toast, busy, confirm, alert, prompt, offerFile, closePopovers, positionBars, textDialog, rememberText, popOpen: () => !pop.classList.contains('hidden') };
+  return { activeSlot, refresh, toast, busy, confirm, alert, prompt, offerFile, closePopovers, positionBars, textDialog, rememberText, scaleDialog, popOpen: () => !pop.classList.contains('hidden') };
 }

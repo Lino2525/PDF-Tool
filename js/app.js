@@ -9,6 +9,8 @@ import {
 import { exportPdf, blankPdf, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js';
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
 import { initUI } from './ui.js';
+import { loadStamps, getStamp, setStampListener, stampPayload, importPayload } from './stamps.js';
+import { setImageResolver, measureGeom } from './items.js';
 
 const $ = (id) => document.getElementById(id);
 const GAP = 24;            // Abstand zwischen Seiten (pt)
@@ -32,6 +34,8 @@ export const S = {
   clipboard: null,       // {items, w, h}
   area: null,            // {p, r:[x0,y0,x1,y1]}
   ruler: lsGet('ruler', null), // {x,y,a} Dokumentkoordinaten
+  scales: [],            // Maßstab pro Seite: {den, u, dec} oder null (= nicht festgelegt)
+  mPending: null,        // erster Messpunkt {p, x, y}
   cssW: 0, cssH: 0, dpr: 1,
 };
 
@@ -332,7 +336,7 @@ function drawInk() {
   x.setTransform(1, 0, 0, 1, 0, 0);
   x.clearRect(0, 0, cInk.width, cInk.height);
   if (!S.doc) return;
-  const skip = drag && drag.type === 'seldrag' ? selectedSet() : null;
+  const skip = drag && (drag.type === 'seldrag' || drag.type === 'mhandle') ? selectedSet() : null;
   const minW = 0.8 / (S.view.s * S.dpr);
   for (const p of visiblePages()) {
     const pg = S.doc.pages[p];
@@ -432,7 +436,21 @@ function drawLive() {
         if (r.it.t === 'k') drawClip(x, r.it); else strokeItem(x, r.it, minW);
       }
     }
+    const mSel = singleMeasure();
+    if (mSel) {
+      const it = drag && drag.type === 'mhandle' ? drag.preview : mSel.it;
+      if (drag && drag.type === 'mhandle') { x.setTransform(...pageMatrix(mSel.p)); strokeItem(x, it, minW); }
+      x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
+      const [ox, oy] = pageOff(mSel.p);
+      for (const [px, py] of [[it.x0, it.y0], [it.x1, it.y1]]) {
+        const [hx, hy] = apply(mul(S.V, T), px + ox, py + oy);
+        x.fillStyle = '#fff'; x.beginPath(); x.arc(hx, hy, 9, 0, Math.PI * 2); x.fill();
+        x.fillStyle = '#1a73e8'; x.beginPath(); x.arc(hx, hy, 6, 0, Math.PI * 2); x.fill();
+      }
+      if (drag && drag.type === 'mhandle') label(x, drag.sx, drag.sy, measureGeom(it).str);
+    }
     const b = S.sel.bbox;
+    if (!mSel) {
     x.setTransform(...mul([S.dpr, 0, 0, S.dpr, 0, 0], mul(S.V, T)));
     x.save();
     x.setLineDash([5 / S.view.s, 4 / S.view.s]);
@@ -446,6 +464,16 @@ function drawLive() {
     x.beginPath(); x.arc(hx, hy, 9, 0, Math.PI * 2); x.fill();
     x.fillStyle = '#fff';
     x.beginPath(); x.arc(hx, hy, 4, 0, Math.PI * 2); x.fill();
+    }
+  }
+
+  // erster Messpunkt
+  if (S.mPending) {
+    const [ox, oy] = pageOff(S.mPending.p);
+    x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
+    const [hx, hy] = docToScreen(S.mPending.x + ox, S.mPending.y + oy);
+    x.fillStyle = '#fff'; x.beginPath(); x.arc(hx, hy, 8, 0, Math.PI * 2); x.fill();
+    x.fillStyle = '#1a73e8'; x.beginPath(); x.arc(hx, hy, 5, 0, Math.PI * 2); x.fill();
   }
 
   // Bereich für Kopieren
@@ -477,6 +505,12 @@ function drawLive() {
     if (it) strokeItem(x, it, minW);
     x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
     if (drag.labelText) label(x, drag.sx, drag.sy, drag.labelText);
+  } else if (drag.type === 'measure' && drag.moved) {
+    x.setTransform(...pageMatrix(drag.p));
+    const it = measureItem(drag.p, drag.x0, drag.y0, drag.x1, drag.y1);
+    strokeItem(x, it, minW);
+    x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
+    label(x, drag.sx, drag.sy, measureGeom(it).str);
   } else if (drag.type === 'lasso') {
     x.setTransform(...mul([S.dpr, 0, 0, S.dpr, 0, 0], S.V));
     x.beginPath();
@@ -965,6 +999,146 @@ export function editSelectedText() {
   editText(r.p, r.it);
 }
 
+// ---------- Messen
+function pageScale(p) { return S.scales[p] || { den: 1, u: 'mm', dec: 1 }; }
+function measureItem(p, x0, y0, x1, y1) {
+  const sl = ui.activeSlot();
+  const sc = pageScale(p);
+  const base = sl && sl.type === 'measure' ? sl : { c: '#1f5fd6', w: mm2pt(0.25), fs: mm2pt(2.5) / 0.718 };
+  return { t: 'm', x0, y0, x1, y1, w: base.w, c: base.c, fs: base.fs || mm2pt(2.5) / 0.718, den: sc.den, u: sc.u, dec: sc.dec, bg: true };
+}
+// Punkt an vorhandenen Messpunkten einrasten (für Kettenmaße)
+function snapMeasurePt(p, x, y) {
+  const r = pxToPage(12);
+  let best = null, bd = r;
+  for (const it of S.ann[p]) {
+    if (it.t !== 'm') continue;
+    for (const [px, py] of [[it.x0, it.y0], [it.x1, it.y1]]) { const d = dist(x, y, px, py); if (d < bd) { bd = d; best = [px, py]; } }
+  }
+  return best || [x, y];
+}
+function startMeasure(e, sx, sy) {
+  const [dx, dy] = screenToDoc(sx, sy);
+  // Auf vorhandene Messung getippt? -> auswählen (Punkte verschiebbar)
+  const p0 = pageFor(dx, dy);
+  const [ox, oy] = pageOff(p0);
+  let hitItem = null;
+  if (!S.mPending) {
+    const list = S.ann[p0];
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].t === 'm' && hit(list[i], dx - ox, dy - oy, pxToPage(12))) { hitItem = list[i]; break; }
+    }
+  }
+  const p = S.mPending ? S.mPending.p : p0;
+  const [qx, qy] = pageOff(p);
+  const [lx, ly] = snapMeasurePt(p, dx - qx, dy - qy);
+  drag = { type: 'measure', id: e.pointerId, ptype: e.pointerType, p, x0: S.mPending ? S.mPending.x : lx, y0: S.mPending ? S.mPending.y : ly, x1: lx, y1: ly, sx0: sx, sy0: sy, sx, sy, moved: false, second: !!S.mPending, hitItem };
+}
+function moveMeasure(sx, sy) {
+  const d = drag;
+  d.sx = sx; d.sy = sy;
+  if (dist(sx, sy, d.sx0, d.sy0) > 10) d.moved = true;
+  const [lx, ly] = localPt(sx, sy, d.p);
+  [d.x1, d.y1] = snapMeasurePt(d.p, lx, ly);
+}
+function endMeasure(d) {
+  if (d.second) {
+    S.mPending = null;
+    if (dist(d.x0, d.y0, d.x1, d.y1) > pxToPage(3)) addMeasure(d);
+    return;
+  }
+  if (d.moved && dist(d.x0, d.y0, d.x1, d.y1) > pxToPage(6)) { addMeasure(d); return; }
+  if (d.hitItem) { setSelection([{ p: d.p, it: d.hitItem }]); return; } // Antippen = auswählen
+  S.mPending = { p: d.p, x: d.x0, y: d.y0 };
+}
+function addMeasure(d) {
+  const it = measureItem(d.p, round3(d.x0), round3(d.y0), round3(d.x1), round3(d.y1));
+  addItem(d.p, it);
+}
+function startHandleDrag(e, sx, sy, which) {
+  const m = singleMeasure();
+  drag = { type: 'mhandle', id: e.pointerId, ptype: e.pointerType, which, p: m.p, orig: m.it, preview: m.it, sx, sy };
+  invalidate('ink');
+}
+function moveHandleDrag(sx, sy) {
+  const d = drag;
+  d.sx = sx; d.sy = sy;
+  const [lx, ly] = localPt(sx, sy, d.p);
+  const o = d.orig;
+  const others = S.ann[d.p].filter((it) => it !== o);
+  const saved = S.ann[d.p];
+  S.ann[d.p] = others; // nicht am eigenen Punkt einrasten
+  const [x, y] = snapMeasurePt(d.p, lx, ly);
+  S.ann[d.p] = saved;
+  d.preview = d.which === 'h0' ? { ...o, x0: round3(x), y0: round3(y) } : { ...o, x1: round3(x), y1: round3(y) };
+}
+function endHandleDrag(d) {
+  if (d.preview === d.orig) { invalidate('ink'); return; }
+  pushUndo();
+  S.ann[d.p] = S.ann[d.p].map((it) => (it === d.orig ? d.preview : it));
+  setSelection([{ p: d.p, it: d.preview }]);
+  changed();
+}
+
+export function setScale(sc, all, p) {
+  const pages = all ? S.doc.pages.map((_, i) => i) : [p];
+  pushUndo();
+  for (const i of pages) {
+    S.scales[i] = { ...sc };
+    if (S.ann[i].some((it) => it.t === 'm')) S.ann[i] = S.ann[i].map((it) => (it.t === 'm' ? { ...it, den: sc.den, u: sc.u, dec: sc.dec } : it));
+  }
+  S.sel = null;
+  changed();
+  ui.toast(`Maßstab 1:${String(sc.den).replace('.', ',')} (${sc.u}) ${all ? 'für alle Seiten' : 'für diese Seite'}`);
+}
+export function currentPage() { return S.doc ? pageFor(...screenToDoc(S.cssW / 2, S.cssH / 2)) : 0; }
+export async function openScaleDialog(calibrateFrom) {
+  if (!S.doc) return;
+  const p = calibrateFrom ? calibrateFrom.p : currentPage();
+  const sc = S.scales[p] || { den: 100, u: 'm', dec: 2 };
+  let den = sc.den;
+  if (calibrateFrom) {
+    const it = calibrateFrom.it;
+    const real = await ui.prompt(`Tatsächliche Länge dieser Strecke in ${it.u || sc.u}:`, measureGeom(it).str.replace(/\s.*$/, ''));
+    if (real == null) return;
+    const v = parseFloat(String(real).replace(',', '.'));
+    const paperMm = (Math.hypot(it.x1 - it.x0, it.y1 - it.y0) * 25.4) / 72;
+    const div = { mm: 1, cm: 10, m: 1000 }[it.u || sc.u];
+    if (!(v > 0) || !(paperMm > 0)) return;
+    den = Math.round(((v * div) / paperMm) * 1000) / 1000;
+    const res = await ui.scaleDialog({ den, u: it.u || sc.u, dec: sc.dec, pages: S.doc.pages.length });
+    if (res) setScale(res, res.all, p);
+    return;
+  }
+  const res = await ui.scaleDialog({ den, u: sc.u, dec: sc.dec, pages: S.doc.pages.length, isSet: !!S.scales[p] });
+  if (res) setScale(res, res.all, p);
+}
+export function calibrateSelected() { const m = singleMeasure(); if (m) openScaleDialog(m); }
+export const scaleIsSet = () => !!(S.doc && S.scales[currentPage()]);
+export const scaleText = () => { if (!S.doc) return ''; const s = S.scales[currentPage()]; return s ? `1:${String(s.den).replace('.', ',')}` : '1:?'; };
+
+// ---------- Stempel
+function startStamp(e, sx, sy, slot) {
+  const [dx, dy] = screenToDoc(sx, sy);
+  const p = pageFor(dx, dy);
+  const [ox, oy] = pageOff(p);
+  drag = { type: 'stamp', id: e.pointerId, ptype: e.pointerType, p, lx: dx - ox, ly: dy - oy, sx0: sx, sy0: sy, sx, sy, slot };
+}
+function endStamp(d) {
+  if (dist(d.sx0, d.sy0, d.sx, d.sy) > 12) return;
+  // vorhandenen Stempel antippen -> auswählen
+  const list = S.ann[d.p];
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].t === 'i' && hit(list[i], d.lx, d.ly, 0)) { setSelection([{ p: d.p, it: list[i] }]); return; }
+  }
+  const st = getStamp(d.slot.sid) || getStamp('entwurf');
+  if (!st || !st.w) { ui.toast('Stempel nicht verfügbar'); return; }
+  const w = mm2pt(d.slot.wmm || 60), h = (w * st.h) / st.w;
+  const it = { t: 'i', sid: st.id, x: round3(d.lx - w / 2), y: round3(d.ly - h / 2), w: round3(w), h: round3(h) };
+  addItem(d.p, it);
+  setSelection([{ p: d.p, it }]);
+}
+
 // Radierer
 function startErase(e, sx, sy, slot) {
   drag = { type: 'erase', id: e.pointerId, ptype: e.pointerType, mode: slot.mode || 'part', rPx: slot.size || 12, sx, sy, lx: sx, ly: sy, changed: false };
@@ -1002,8 +1176,19 @@ function eraseAt(sx, sy) {
 }
 
 // Auswahl ziehen/skalieren
+function singleMeasure() {
+  return S.sel && S.sel.refs.length === 1 && S.sel.refs[0].it.t === 'm' ? S.sel.refs[0] : null;
+}
 function selHitTest(sx, sy) {
   if (!S.sel) return null;
+  const m = singleMeasure();
+  if (m) {
+    const [ox, oy] = pageOff(m.p);
+    if (dist(sx, sy, ...docToScreen(m.it.x0 + ox, m.it.y0 + oy)) < 24) return 'h0';
+    if (dist(sx, sy, ...docToScreen(m.it.x1 + ox, m.it.y1 + oy)) < 24) return 'h1';
+    const [dx, dy] = screenToDoc(sx, sy);
+    return hit(m.it, dx - ox, dy - oy, pxToPage(12)) ? 'move' : null;
+  }
   const b = S.sel.bbox;
   const [hx, hy] = docToScreen(b[2], b[3]);
   if (dist(sx, sy, hx, hy) < 22) return 'scale';
@@ -1069,14 +1254,21 @@ function startAction(e, sx, sy) {
   const slot = ui.activeSlot();
   // Auswahl hat Vorrang
   const sh = selHitTest(sx, sy);
+  if (sh === 'h0' || sh === 'h1') { startHandleDrag(e, sx, sy, sh); return; }
   if (sh) { startSelDrag(e, sx, sy, sh); return; }
-  if (S.sel) clearSelection();
+  if (S.sel) {
+    clearSelection();
+    if (slot.type === 'stamp' || slot.type === 'measure') return; // Antippen daneben hebt nur die Auswahl auf
+  }
+  if (S.mPending && slot.type !== 'measure') { S.mPending = null; invalidate('live'); }
   if (S.area) cancelArea();
   if (slot.type === 'pen') startPen(e, sx, sy, slot);
   else if (slot.type === 'eraser') startErase(e, sx, sy, slot);
   else if (slot.type === 'lasso') startLasso(e, sx, sy);
   else if (slot.type === 'area') startArea(e, sx, sy);
   else if (slot.type === 'text') startText(e, sx, sy, slot);
+  else if (slot.type === 'measure') startMeasure(e, sx, sy);
+  else if (slot.type === 'stamp') startStamp(e, sx, sy, slot);
   invalidate('live');
 }
 
@@ -1096,7 +1288,9 @@ function moveAction(sx, sy, e) {
     if (dist(p[p.length - 2], p[p.length - 1], dx, dy) > pxToPage(2)) p.push(dx, dy);
   } else if (d.type === 'seldrag') moveSelDrag(sx, sy);
   else if (d.type === 'area') moveArea(sx, sy);
-  else if (d.type === 'text') { d.sx = sx; d.sy = sy; }
+  else if (d.type === 'text' || d.type === 'stamp') { d.sx = sx; d.sy = sy; }
+  else if (d.type === 'measure') moveMeasure(sx, sy);
+  else if (d.type === 'mhandle') { moveHandleDrag(sx, sy); invalidate('ink'); }
   invalidate('live');
   if (d.type === 'seldrag') invalidate('ink');
 }
@@ -1106,6 +1300,9 @@ function endAction() {
   if (!d) return;
   if (d.type === 'seldrag') { endSelDrag(); invalidate('live'); return; }
   drag = null;
+  if (d.type === 'mhandle') { endHandleDrag(d); invalidate('live'); return; }
+  if (d.type === 'measure') { endMeasure(d); invalidate('live'); return; }
+  if (d.type === 'stamp') { endStamp(d); invalidate('live'); return; }
   if (d.type === 'pen') endPen(d);
   else if (d.type === 'text') endText(d);
   else if (d.type === 'erase') { if (d.changed) changed(); }
@@ -1345,7 +1542,7 @@ function saveMetaSoon() {
 async function saveMeta() {
   if (!S.doc) return;
   try {
-    await idbPut('meta', { name: S.doc.name, ann: S.ann.map((l) => l.map(serialize)), view: S.view, ts: Date.now() });
+    await idbPut('meta', { name: S.doc.name, ann: S.ann.map((l) => l.map(serialize)), scales: S.scales, view: S.view, ts: Date.now() });
   } catch (err) { console.warn('Autosave fehlgeschlagen', err); }
 }
 window.addEventListener('pagehide', () => { if (S.doc) saveMeta(); });
@@ -1372,7 +1569,8 @@ export async function loadPdfBytes(bytes, name, opts = {}) {
           try {
             const json = JSON.parse(new TextDecoder().decode(data.content));
             pdf.destroy();
-            return loadPdfBytes(new Uint8Array(orig.content), name, { ann: json.ann });
+            if (json.stamps) await importPayload(json.stamps);
+            return loadPdfBytes(new Uint8Array(orig.content), name, { ann: json.ann, scales: json.scales });
           } catch (err) { console.warn(err); }
         }
         ui.busy(true, 'Öffne PDF …');
@@ -1384,7 +1582,8 @@ export async function loadPdfBytes(bytes, name, opts = {}) {
     S.doc = { name: name || 'Dokument.pdf', bytes, pdf, pages };
     const ann = opts.ann && opts.ann.length === pages.length ? opts.ann : pages.map(() => []);
     S.ann = ann.map((l) => (l || []).filter((it) => it.t !== 'k' || (it.src >= 0 && it.src < pages.length)));
-    S.undo = []; S.redo = []; S.sel = null; S.area = null;
+    S.undo = []; S.redo = []; S.sel = null; S.area = null; S.mPending = null;
+    S.scales = pages.map((_, i) => (opts.scales && opts.scales[i]) || null);
     if (opts.view) setView(opts.view, { quiet: true }); else fitWidth();
     if (!opts.restore) {
       await idbPut('bytes', bytes);
@@ -1418,8 +1617,9 @@ export async function doExport() {
   if (!S.doc) return;
   ui.busy(true, 'Exportiere als Vektor-PDF …');
   try {
-    const json = S.settings.editable ? JSON.stringify({ v: 1, ann: S.ann.map((l) => l.map(serialize)) }) : null;
-    const out = await exportPdf({ bytes: S.doc.bytes, pages: S.doc.pages, ann: S.ann, editableJson: json });
+    const used = new Set(S.ann.flat().filter((it) => it.t === 'i').map((it) => it.sid));
+    const json = S.settings.editable ? JSON.stringify({ v: 2, ann: S.ann.map((l) => l.map(serialize)), scales: S.scales, stamps: stampPayload(used) }) : null;
+    const out = await exportPdf({ bytes: S.doc.bytes, pages: S.doc.pages, ann: S.ann, editableJson: json, getImage: (id) => getStamp(id) });
     const base = S.doc.name.replace(/\.pdf$/i, '').replace(/_bearbeitet$/, '');
     const file = new File([out], `${base}_bearbeitet.pdf`, { type: 'application/pdf' });
     ui.busy(false);
@@ -1434,14 +1634,15 @@ export async function doExport() {
 async function restore() {
   try {
     const [bytes, meta] = await Promise.all([idbGet('bytes'), idbGet('meta')]);
-    if (bytes && meta) await loadPdfBytes(bytes, meta.name, { ann: meta.ann, view: meta.view, restore: true });
+    if (bytes && meta) await loadPdfBytes(bytes, meta.name, { ann: meta.ann, scales: meta.scales, view: meta.view, restore: true });
   } catch (err) { console.warn('Wiederherstellen fehlgeschlagen', err); }
 }
 
 // ---------------------------------------------------------------- Start
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
-  copyArea, copyAreaAsImage, cancelArea, editSelectedText, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
+  copyArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
+  cancelMeasure: () => { S.mPending = null; invalidate('live'); }, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,
   isDragging: () => !!drag,
 };
@@ -1449,6 +1650,9 @@ export const app = {
 ui = initUI(app);
 window.__pdftool = app; // für Tests und Fehlersuche
 ui.refresh();
+setImageResolver((id) => { const st = getStamp(id); return st && st.img; });
+setStampListener(() => { invalidate('ink'); ui.refresh(); });
+loadStamps();
 window.addEventListener('resize', () => requestAnimationFrame(resize));
 resize();
 restore();

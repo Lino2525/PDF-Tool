@@ -5,10 +5,10 @@ import {
   PDFDocument, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject,
   setLineWidth, setLineCap, setLineJoin, setDashPattern, setStrokingRgbColor, moveTo, lineTo,
   appendBezierCurve, closePath, stroke, setGraphicsState, LineCapStyle, LineJoinStyle,
-  fillAndStroke, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
+  fillAndStroke, fill, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
 } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { inv, mul, apply, translate } from './geom.js';
-import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH } from './items.js';
+import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom } from './items.js';
 
 export const ATTACH_ORIGINAL = 'pdftool-original.pdf';
 export const ATTACH_DATA = 'pdftool-data.json';
@@ -20,13 +20,14 @@ function hexToRgb(hex) {
 
 const r4 = (v) => Math.round(v * 10000) / 10000;
 
-export async function exportPdf({ bytes, pages, ann, editableJson }) {
+export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
   const out = await PDFDocument.load(bytes, { updateMetadata: false, ignoreEncryption: true });
   if (out.isEncrypted) throw new Error('Diese PDF ist verschlüsselt und kann nicht verändert werden.');
   const needsClips = ann.some((list) => list && list.some((it) => it.t === 'k'));
   const src = needsClips ? await PDFDocument.load(bytes, { updateMetadata: false, ignoreEncryption: true }) : null;
   const opages = out.getPages();
-  const hasText = ann.some((list) => list && list.some((it) => it.t === 'x'));
+  const hasText = ann.some((list) => list && list.some((it) => it.t === 'x' || it.t === 'm'));
+  const imgCache = new Map();
   const font = hasText ? await out.embedFont(StandardFonts.Helvetica) : null;
   const encCache = new Map();
   const encodable = (ch) => {
@@ -70,6 +71,41 @@ export async function exportPdf({ bytes, pages, ann, editableJson }) {
         // Quell-Benutzerraum -> Quell-Seitenraum -> Ziel-Seitenraum
         const M = mul(mul(translate(it.x, it.y), [it.s, 0, 0, it.s, 0, 0]), mul(translate(-it.sx, -it.sy), sp.vt));
         ops.push(pushGraphicsState(), concatTransformationMatrix(...M.map(r4)), drawObject(name), popGraphicsState());
+        continue;
+      }
+      if (it.t === 'i') {
+        let emb = imgCache.get(it.sid);
+        if (emb === undefined) {
+          const src = getImage && getImage(it.sid);
+          emb = null;
+          if (src) {
+            try { emb = src.type === 'image/jpeg' ? await out.embedJpg(src.bytes) : await out.embedPng(src.bytes); } catch (e) { console.warn(e); }
+          }
+          imgCache.set(it.sid, emb);
+        }
+        if (!emb) continue;
+        const name = page.node.newXObject('PdfToolImg', emb.ref);
+        ops.push(pushGraphicsState(), concatTransformationMatrix(r4(it.w), 0, 0, r4(-it.h), r4(it.x), r4(it.y + it.h)), drawObject(name), popGraphicsState());
+        continue;
+      }
+      if (it.t === 'm') {
+        if (!fontName) fontName = page.node.newFontDictionary('PdfToolF', font.ref);
+        const g = measureGeom(it);
+        ops.push(pushGraphicsState());
+        if (it.bg !== false) {
+          ops.push(setGraphicsState(gs(1, 0.85)), setFillingRgbColor(1, 1, 1), moveTo(r4(g.box[0][0]), r4(g.box[0][1])));
+          for (let k = 1; k < 4; k++) ops.push(lineTo(r4(g.box[k][0]), r4(g.box[k][1])));
+          ops.push(closePath(), fill(), setGraphicsState(gs(1, 1)));
+        }
+        ops.push(setStrokingRgbColor(...hexToRgb(it.c)), setLineWidth(r4(it.w)), setLineCap(LineCapStyle.Butt));
+        for (const [a, b, c, d] of g.segs) ops.push(moveTo(r4(a), r4(b)), lineTo(r4(c), r4(d)));
+        ops.push(stroke());
+        const c = Math.cos(g.a), sn = Math.sin(g.a);
+        ops.push(
+          concatTransformationMatrix(r4(c), r4(sn), r4(-sn), r4(c), r4(g.bx), r4(g.by)),
+          concatTransformationMatrix(1, 0, 0, -1, 0, 0),
+          setFillingRgbColor(...hexToRgb(it.c)), beginText(), setFontAndSize(fontName, r4(it.fs)),
+          setTextMatrix(1, 0, 0, 1, r4(-g.tw / 2), 0), showText(font.encodeText(safe(g.str))), endText(), popGraphicsState());
         continue;
       }
       if (it.t === 'x') {
