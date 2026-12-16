@@ -29,6 +29,7 @@
       <input id="wSlider" type="range" aria-label="Strichstärke">
       <button id="wLabel" class="wlabel">0,35</button><span class="unit">mm</span>
     </div>
+    <button id="bAdd" class="ib" title="PDF oder Bild hinzufügen"></button>
     <button id="bGrid" class="ib" title="Raster"></button>
     <button id="bRuler" class="ib" title="Lineal"></button>
     <button id="bPaste" class="ib hidden" title="Einfügen"></button>
@@ -63,6 +64,7 @@
 <div id="busy" class="busy hidden"><div class="spin"></div><span>Bitte warten …</span></div>
 <div id="toast" class="toast"></div>
 <input id="fileInput" type="file" accept="application/pdf,.pdf" hidden>
+<input id="addInput" type="file" accept="application/pdf,.pdf,image/*" multiple hidden>
 
 <script type="module" src="js/app.js"></script>
 </body>

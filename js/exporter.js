@@ -176,3 +176,29 @@ export async function blankPdf(wMm, hMm) {
   doc.addPage([(wMm * 72) / 25.4, (hMm * 72) / 25.4]);
   return doc.save();
 }
+
+// Weitere PDF oder ein Bild in das Dokument einfügen (ab Seite insertAt).
+// Die Originalinhalte bleiben Vektor; Bilder kommen als eigene A4-Seite.
+export async function mergeInto(baseBytes, addBytes, type, insertAt) {
+  const base = await PDFDocument.load(baseBytes, { updateMetadata: false, ignoreEncryption: true });
+  if (base.isEncrypted) throw new Error('Das aktuelle Dokument ist verschlüsselt.');
+  let count = 0;
+  if (type === 'application/pdf') {
+    const add = await PDFDocument.load(addBytes, { updateMetadata: false, ignoreEncryption: true });
+    if (add.isEncrypted) throw new Error('Die hinzugefügte PDF ist verschlüsselt.');
+    const pages = await base.copyPages(add, add.getPageIndices());
+    pages.forEach((p, k) => base.insertPage(insertAt + k, p));
+    count = pages.length;
+  } else {
+    const img = type === 'image/png' ? await base.embedPng(addBytes) : await base.embedJpg(addBytes);
+    const landscape = img.width > img.height;
+    const W = ((landscape ? 297 : 210) * 72) / 25.4, H = ((landscape ? 210 : 297) * 72) / 25.4;
+    const m = (10 * 72) / 25.4;
+    const f = Math.min((W - 2 * m) / img.width, (H - 2 * m) / img.height);
+    const w = img.width * f, h = img.height * f;
+    const page = base.insertPage(insertAt, [W, H]);
+    page.drawImage(img, { x: (W - w) / 2, y: (H - h) / 2, width: w, height: h });
+    count = 1;
+  }
+  return { bytes: await base.save(), count };
+}

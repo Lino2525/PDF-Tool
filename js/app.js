@@ -6,7 +6,7 @@ import {
 import {
   strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, clipItemToPoly, serialize,
 } from './items.js';
-import { exportPdf, blankPdf, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js';
+import { exportPdf, blankPdf, mergeInto, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js';
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
 import { initUI } from './ui.js';
 import { loadStamps, getStamp, setStampListener, stampPayload, importPayload } from './stamps.js';
@@ -26,7 +26,7 @@ export const S = {
   view: { s: 1, a: 0, tx: 0, ty: 0 },
   V: [1, 0, 0, 1, 0, 0], Vi: [1, 0, 0, 1, 0, 0],
   settings: Object.assign(
-    { grid: false, gridSnap: false, ruler: false, fingerDraw: 'auto', editable: true, rotateGesture: true },
+    { grid: false, gridSnap: false, ruler: false, fingerDraw: 'auto', editable: true, rotateGesture: true, sideBySide: false },
     lsGet('settings', {}),
   ),
   penSeen: lsGet('penSeen', false),
@@ -104,8 +104,34 @@ export function setView(v, { quiet = false } = {}) {
   if (!quiet) saveMetaSoon();
 }
 
+function applyLayout(pages) {
+  if (S.settings.sideBySide) {
+    // nebeneinander, oben bündig
+    let x = 0;
+    for (const pg of pages) { pg.ox = x; pg.oy = 0; x += pg.w + GAP; }
+  } else {
+    let y = 0;
+    for (const pg of pages) { pg.ox = -pg.w / 2; pg.oy = y; y += pg.h + GAP; }
+  }
+}
+export function goToPage(p) {
+  if (!S.doc) return;
+  const pg = S.doc.pages[Math.max(0, Math.min(S.doc.pages.length - 1, p))];
+  const s = Math.min((S.cssW - 32) / pg.w, S.settings.sideBySide ? (S.cssH - 32) / pg.h : 4, 4);
+  setView({ s, a: 0, tx: S.cssW / 2 - (pg.ox + pg.w / 2) * s, ty: 16 - pg.oy * s });
+}
+export function toggleSideBySide() {
+  if (!S.doc) { S.settings.sideBySide = !S.settings.sideBySide; saveSettings(); return; }
+  const p = pageFor(...screenToDoc(S.cssW / 2, S.cssH / 2));
+  S.settings.sideBySide = !S.settings.sideBySide;
+  saveSettings();
+  clearSelection();
+  applyLayout(S.doc.pages);
+  goToPage(p);
+}
 export function fitWidth() {
   if (!S.doc) return;
+  if (S.settings.sideBySide) { goToPage(pageFor(...screenToDoc(S.cssW / 2, S.cssH / 2))); return; }
   const p = S.doc.pages[pageFor(...screenToDoc(S.cssW / 2, S.cssH / 2))] || S.doc.pages[0];
   const maxW = Math.max(...S.doc.pages.map((q) => q.w));
   const s = Math.min((S.cssW - 32) / maxW, 4);
@@ -1662,14 +1688,14 @@ export async function loadPdfBytes(bytes, name, opts = {}) {
       }
     }
     closeDoc(true);
-    let y = 0;
-    for (const pg of pages) { pg.ox = -pg.w / 2; pg.oy = y; y += pg.h + GAP; }
+    applyLayout(pages);
     S.doc = { name: name || 'Dokument.pdf', bytes, pdf, pages };
     const ann = opts.ann && opts.ann.length === pages.length ? opts.ann : pages.map(() => []);
     S.ann = ann.map((l) => (l || []).filter((it) => it.t !== 'k' || (it.src >= 0 && it.src < pages.length)));
-    S.undo = []; S.redo = []; S.sel = null; S.area = null; S.mPending = null;
+    S.undo = opts.undo || []; S.redo = opts.redo || []; S.sel = null; S.area = null; S.mPending = null;
     S.scales = pages.map((_, i) => (opts.scales && opts.scales[i]) || null);
-    if (opts.view) setView(opts.view, { quiet: true }); else fitWidth();
+    if (opts.goTo != null) goToPage(opts.goTo);
+    else if (opts.view) setView(opts.view, { quiet: true }); else fitWidth();
     if (!opts.restore) {
       await idbPut('bytes', bytes);
       await saveMeta();
@@ -1691,6 +1717,51 @@ export function closeDoc(silent) {
   if (!silent) { idbDel('bytes'); idbDel('meta'); }
   invalidate('all');
   ui && ui.refresh();
+}
+
+// Weitere PDF / Bild in das aktuelle Dokument einfügen. Zeichnungen bleiben erhalten.
+async function toEmbeddable(file) {
+  const type = file.type || (/\.pdf$/i.test(file.name) ? 'application/pdf' : '');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (type === 'application/pdf' || type === 'image/png' || type === 'image/jpeg') return { bytes, type };
+  // z. B. HEIC-Fotos vom iPad: über Canvas nach JPEG umwandeln
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    c.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
+    releaseCanvas(c);
+    return { bytes: new Uint8Array(await blob.arrayBuffer()), type: 'image/jpeg' };
+  } catch { throw new Error('Dateiformat wird nicht unterstützt (bitte PDF, JPG oder PNG).'); }
+  finally { URL.revokeObjectURL(url); }
+}
+export async function addDocument(file, where) {
+  if (!S.doc) { const b = new Uint8Array(await file.arrayBuffer()); return loadPdfBytes(b, file.name); }
+  ui.busy(true, 'Füge hinzu …');
+  try {
+    const add = await toEmbeddable(file);
+    const n0 = S.doc.pages.length;
+    const insertAt = where === 'after' ? currentPage() + 1 : n0;
+    const { bytes, count } = await mergeInto(S.doc.bytes, add.bytes, add.type, insertAt);
+    const map = (i) => (i < insertAt ? i : i + count);
+    const remap = (list) => {
+      const out = Array.from({ length: n0 + count }, () => []);
+      list.forEach((l, i) => { out[map(i)] = (l || []).map((it) => (it.t === 'k' ? { ...it, src: map(it.src) } : it)); });
+      return out;
+    };
+    const scales = Array(n0 + count).fill(null);
+    S.scales.forEach((sc, i) => { scales[map(i)] = sc; });
+    const opts = { ann: remap(S.ann), scales, undo: S.undo.map(remap), redo: S.redo.map(remap), goTo: insertAt };
+    ui.busy(false);
+    await loadPdfBytes(bytes, S.doc.name, opts);
+    ui.toast(`${count} Seite${count === 1 ? '' : 'n'} hinzugefügt (ab Seite ${insertAt + 1})`, 3500);
+  } catch (err) {
+    console.error(err);
+    ui.busy(false);
+    ui.alert('Hinzufügen fehlgeschlagen: ' + (err && err.message ? err.message : err));
+  }
 }
 
 export async function newBlank(wMm, hMm) {
@@ -1726,6 +1797,7 @@ async function restore() {
 // ---------------------------------------------------------------- Start
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
+  addDocument, toggleSideBySide, goToPage, currentPage,
   copyArea, duplicateArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
   cancelMeasure: () => { S.mPending = null; invalidate('live'); }, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,

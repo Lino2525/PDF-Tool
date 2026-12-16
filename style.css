@@ -190,3 +190,20 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
 .pop .stdel { position: absolute; top: -8px; right: -8px; width: 24px; height: 24px; border-radius: 50%; border: 0; background: var(--danger); color: #fff; font-weight: 700; padding: 0; }
 .dlg .num.big { width: 120px; font-size: 18px; font-weight: 600; }
 .dlg .hint2 { font-size: 12px; color: #777; margin: 4px 0 12px; }
+
+/* ---------- v5: kompaktere Leiste, damit alle Werkzeuge quer aufs iPad passen */
+.slot { width: 42px; }
+.slots { gap: 2px; padding: 0 4px; }
+.ib { width: 38px; }
+.wbox input[type=range] { width: 80px; }
+.wlabel { min-width: 38px; }
+@media (max-width: 1100px) {
+  .slot { width: 40px; }
+  .ib { width: 34px; }
+  .wbox input[type=range] { width: 60px; }
+  .wbox .unit { display: none; }
+}
+/* Hinweis, dass die Werkzeugleiste seitlich wischbar ist */
+.slots.more-r { -webkit-mask-image: linear-gradient(to right, #000 85%, transparent); mask-image: linear-gradient(to right, #000 85%, transparent); }
+.slots.more-l.more-r { -webkit-mask-image: linear-gradient(to right, transparent, #000 10%, #000 85%, transparent); mask-image: linear-gradient(to right, transparent, #000 10%, #000 85%, transparent); }
+.slots.more-l:not(.more-r) { -webkit-mask-image: linear-gradient(to right, transparent, #000 15%); mask-image: linear-gradient(to right, transparent, #000 15%); }

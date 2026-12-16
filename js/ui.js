@@ -23,6 +23,7 @@ const ICON = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   measure: '<path d="M3 15l12-12 6 6-12 12z"/><path d="M7 11l2 2M10 8l1.5 1.5M13 5l2 2"/><path d="M3 21h4M3 19v4" stroke-width="1.4"/>',
   stamp: '<path d="M9 3h6l-1 7h-4z"/><path d="M4 14a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3H4z"/><path d="M5 21h14"/>',
+  addpdf: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v7M8.5 14.5h7"/>',
   text: '<path d="M5 6V4.5h14V6"/><path d="M12 4.5v15"/><path d="M9 19.5h6"/>',
   fill: '<path d="M4 11l7-7 7 7-7 7z"/><path d="M4 11h14"/><path d="M20 15s1.5 2 1.5 3a1.5 1.5 0 0 1-3 0c0-1 1.5-3 1.5-3z"/>',
 };
@@ -101,6 +102,7 @@ export function initUI(app) {
   $('bUndo').innerHTML = svg('undo');
   $('bRedo').innerHTML = svg('redo');
   $('bGrid').innerHTML = svg('grid');
+  $('bAdd').innerHTML = svg('addpdf');
   $('bRuler').innerHTML = svg('ruler');
   $('bPaste').innerHTML = svg('paste');
   $('bExport').innerHTML = svg('export');
@@ -121,6 +123,24 @@ export function initUI(app) {
   $('bUndo').onclick = () => app.undo();
   $('bRedo').onclick = () => app.redo();
   $('bGrid').onclick = () => app.toggleGrid();
+  const addInput = $('addInput');
+  $('bAdd').onclick = () => addInput.click();
+  addInput.onchange = async () => {
+    const files = [...(addInput.files || [])];
+    addInput.value = '';
+    if (!files.length) return;
+    let where = 'end';
+    if (S.doc && S.doc.pages.length > 1) {
+      const cur = app.currentPage() + 1;
+      where = await dialog(`<p><b>${files.length > 1 ? files.length + ' Dateien' : esc(files[0].name)}</b> hinzufügen – wo einfügen?</p>`, [
+        { label: 'Abbrechen', value: null },
+        { label: `Nach Seite ${cur}`, value: 'after' },
+        { label: 'Am Ende', value: 'end', cls: 'primary' },
+      ]);
+      if (!where) return;
+    }
+    for (const f of files) await app.addDocument(f, where);
+  };
   $('bRuler').onclick = () => app.toggleRuler();
   $('bPaste').onclick = () => app.paste();
   $('bExport').onclick = () => app.doExport();
@@ -180,9 +200,18 @@ export function initUI(app) {
     add.innerHTML = svg('plus');
     add.onclick = () => openAddMenu(add);
     wrap.appendChild(add);
+    updateSlotFade();
     const act = wrap.querySelector('.active');
     if (act && act.scrollIntoView) act.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
+
+  function updateSlotFade() {
+    const w = $('slots');
+    w.classList.toggle('more-l', w.scrollLeft > 4);
+    w.classList.toggle('more-r', w.scrollLeft + w.clientWidth < w.scrollWidth - 4);
+  }
+  $('slots').addEventListener('scroll', updateSlotFade, { passive: true });
+  window.addEventListener('resize', updateSlotFade);
 
   // ------------------------------------------------------------ Strichstärke
   const slider = $('wSlider'), wLabel = $('wLabel');
@@ -415,10 +444,12 @@ export function initUI(app) {
         <button data-a="a4">${svg('plus')}<span>Leeres Blatt A4 hoch</span></button>
         <button data-a="a4q">${svg('plus')}<span>Leeres Blatt A4 quer</span></button>
         <button data-a="a3q">${svg('plus')}<span>Leeres Blatt A3 quer</span></button>
+        <button data-a="add">${svg('addpdf')}<span>PDF oder Bild hinzufügen …</span></button>
       </div>
       <div class="sep"></div>
       <div class="row acts"><button data-a="rotL">⟲ 90°</button><button data-a="rotR">⟳ 90°</button><button data-a="rot0">Gerade</button><button data-a="fit">Einpassen</button></div>
       <div class="sep"></div>
+      <label class="tog"><span>Seiten nebeneinander</span><input type="checkbox" data-side ${st.sideBySide ? 'checked' : ''}></label>
       ${tog('gridSnap', 'Am Raster fangen (Formen)')}
       ${tog('rotateGesture', 'Mit zwei Fingern drehen')}
       ${tog('editable', 'Export bleibt bearbeitbar (Datei größer)')}
@@ -434,7 +465,9 @@ export function initUI(app) {
         <button data-a="close" class="danger"><span>Dokument schließen</span></button>
       </div>
       <div class="hint">Läuft komplett offline. PDFs und Zeichnungen bleiben auf diesem Gerät.<br>
-      Text ändern: mit Text-Werkzeug oder Lasso auf den Text tippen.<br>Messen: Messwerkzeug erneut antippen = Maßstab festlegen.<br>Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
+      Text ändern: mit Text-Werkzeug oder Lasso auf den Text tippen.<br>Messen: Messwerkzeug erneut antippen = Maßstab festlegen.<br>Weitere PDF oder Bild anhängen: Knopf mit Blatt und Plus.<br>Gesten: 2 Finger tippen = rückgängig, 3 Finger = wiederholen. Linie/Kreis am Ende kurz halten = begradigen.</div>`);
+    const sideCb = el.querySelector('[data-side]');
+    sideCb.onchange = () => app.toggleSideBySide();
     el.querySelectorAll('[data-s]').forEach((c) => (c.onchange = () => { st[c.dataset.s] = c.checked; app.saveSettings(); app.invalidate('all'); }));
     el.querySelectorAll('[data-f]').forEach((b) => (b.onclick = () => {
       st.fingerDraw = b.dataset.f; app.saveSettings();
@@ -446,6 +479,7 @@ export function initUI(app) {
       if (a === 'a4') { closePopovers(); app.newBlank(210, 297); }
       if (a === 'a4q') { closePopovers(); app.newBlank(297, 210); }
       if (a === 'a3q') { closePopovers(); app.newBlank(420, 297); }
+      if (a === 'add') { closePopovers(); $('addInput').click(); }
       if (a === 'rotL') app.rotateView(-Math.PI / 2);
       if (a === 'rotR') app.rotateView(Math.PI / 2);
       if (a === 'rot0') app.resetRotation();
