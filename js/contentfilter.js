@@ -86,10 +86,30 @@ const ap = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
 const PATH = new Set(['m', 'l', 'c', 'v', 'y', 're', 'h']);
 const PAINT = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'n']);
 
+// Farbe eines Farb-Operators als [r,g,b] (0..255) oder null (unbekannt, z. B. Muster)
+function colorOf(op, a) {
+  const nums = a.filter((x) => typeof x === 'number');
+  if (a.some((x) => x && x.name)) return null; // Muster/benannte Farben
+  const to = (v) => Math.round(Math.max(0, Math.min(1, v)) * 255);
+  if (op === 'g' || op === 'G') return [to(nums[0]), to(nums[0]), to(nums[0])];
+  if (op === 'rg' || op === 'RG') return [to(nums[0]), to(nums[1]), to(nums[2])];
+  if (op === 'k' || op === 'K') { const [c, m, y, k] = nums; return [to((1 - c) * (1 - k)), to((1 - m) * (1 - k)), to((1 - y) * (1 - k))]; }
+  // sc/scn: nach Anzahl der Werte raten
+  if (nums.length === 1) return [to(nums[0]), to(nums[0]), to(nums[0])];
+  if (nums.length === 3) return [to(nums[0]), to(nums[1]), to(nums[2])];
+  if (nums.length === 4) { const [c, m, y, k] = nums; return [to((1 - c) * (1 - k)), to((1 - m) * (1 - k)), to((1 - y) * (1 - k))]; }
+  return null;
+}
+const FILL_C = new Set(['g', 'rg', 'k', 'sc', 'scn']);
+const STROKE_C = new Set(['G', 'RG', 'K', 'SC', 'SCN']);
+
 // rect = [x0,y0,x1,y1] im Benutzerraum der Seite. Gibt gefilterten Inhalt als String zurück.
-export function filterOps(str, ops, rect) {
+// excl = Liste von [r,g,b] (0..255): Pfade/Texte in diesen Farben weglassen (Magnet). tol = Farbtoleranz.
+export function filterOps(str, ops, rect, excl, tol = 48) {
   const out = [];
   let ctm = [1, 0, 0, 1, 0, 0], lw = 1;
+  let fillC = [0, 0, 0], strokeC = [0, 0, 0];
+  const isEx = (c) => !!(excl && excl.length && c && excl.some((e) => Math.hypot(e[0] - c[0], e[1] - c[1], e[2] - c[2]) <= tol));
   const stack = [];
   let path = [], bb = null, isClip = false;
   let inText = false, tbuf = [], tkeep = false, tm = null, tlm = null, fs = 12, tl = 0, tz = 1;
@@ -104,7 +124,16 @@ export function filterOps(str, ops, rect) {
 
   for (const o of ops) {
     const a = o.args, op = o.op;
+    if (FILL_C.has(op)) fillC = colorOf(op, a);
+    else if (STROKE_C.has(op)) strokeC = colorOf(op, a);
+    else if (op === 'cs') fillC = [0, 0, 0];
+    else if (op === 'CS') strokeC = [0, 0, 0];
     if (inText) {
+      if ((op === 'Tj' || op === 'TJ' || op === "'" || op === '"') && isEx(fillC)) {
+        // Text in Magnet-Farbe weglassen, Position trotzdem weiterführen
+        if (op === "'" || op === '"') { tlm = mul(tlm, [1, 0, 0, 1, 0, -tl]); tm = tlm.slice(); }
+        continue;
+      }
       tbuf.push(raw(o));
       if (op === 'ET') { if (tkeep) out.push(...tbuf); inText = false; tbuf = []; continue; }
       if (op === 'Tf' && typeof a[1] === 'number') fs = a[1];
@@ -134,13 +163,23 @@ export function filterOps(str, ops, rect) {
     if (op === 'W' || op === 'W*') { path.push(raw(o)); isClip = true; continue; }
     if (PAINT.has(op)) {
       const pad = (lw * scaleOf(ctm)) / 2 + 1;
-      if (isClip || (op !== 'n' && hits(bb, pad))) out.push(...path, raw(o));
+      let paint = raw(o);
+      if (!isClip && op !== 'n' && excl && excl.length) {
+        const strokes = op === 'S' || op === 's' || op.startsWith('B') || op.startsWith('b');
+        const fills = op !== 'S' && op !== 's';
+        const sx = strokes && isEx(strokeC), fx = fills && isEx(fillC);
+        if ((strokes ? sx : true) && (fills ? fx : true)) paint = null; // alles in Magnet-Farbe
+        else if (sx && fills) paint = op === 'B*' || op === 'b*' ? (op === 'b*' ? 'h f*' : 'f*') : (op === 'b' ? 'h f' : 'f');
+        else if (fx && strokes) paint = op === 'b' || op === 'b*' ? 's' : 'S';
+      }
+      if (paint && (isClip || (op !== 'n' && hits(bb, pad)))) out.push(...path, paint);
+      else if (isClip) out.push(...path, raw(o));
       path = []; bb = null; isClip = false;
       continue;
     }
     if (op === 'BT') { inText = true; tbuf = [raw(o)]; tkeep = false; tm = [1, 0, 0, 1, 0, 0]; tlm = tm.slice(); continue; }
-    if (op === 'q') { stack.push([ctm, lw]); out.push(raw(o)); continue; }
-    if (op === 'Q') { const s = stack.pop(); if (s) [ctm, lw] = s; out.push(raw(o)); continue; }
+    if (op === 'q') { stack.push([ctm, lw, fillC, strokeC]); out.push(raw(o)); continue; }
+    if (op === 'Q') { const s = stack.pop(); if (s) [ctm, lw, fillC, strokeC] = s; out.push(raw(o)); continue; }
     if (op === 'cm' && a.length >= 6) { ctm = mul(ctm, a); out.push(raw(o)); continue; }
     if (op === 'w' && typeof a[0] === 'number') lw = a[0];
     out.push(raw(o)); // Zustand, Farben, Bilder, Schattierungen, Formulare … immer behalten

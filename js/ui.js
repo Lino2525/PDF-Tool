@@ -21,7 +21,8 @@ const ICON = {
   menu: '<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>',
   paste: '<rect x="5.5" y="4.5" width="13" height="16.5" rx="2"/><path d="M9 4.5V3h6v1.5"/><path d="M9 11h6M9 15h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
-  cover: '<rect x="3.5" y="5.5" width="17" height="13" rx="2" fill="currentColor" fill-opacity="0.25"/><path d="M7 15l3.5-5 3 3.5 2-2.5L18 15" stroke-dasharray="2 1.8"/>',
+  cover: '<path d="M19.5 2.5 12.2 11"/><path d="M12.2 11c-1.3-.9-3.3-.5-4.2.9L5.6 15.6c-.6 1 .1 2.3 1.2 2.4l4.6.4c1.1.1 2-.6 2.3-1.6l.8-3.1c.4-1.3-.3-2.7-1.6-3.3z"/><path d="M8 16.5l1.2-2M10.6 17.2l.9-2.2"/><path d="M3 21c3.5-1.8 8.5-1.8 12 0" stroke-dasharray="1.8 1.6"/><path d="M5.5 5.5v3M4 7h3M17 15.5v2.4M15.8 16.7h2.4"/>',
+  pipette: '<path d="M14.5 4.5l5 5"/><path d="M17.5 2.5a2.1 2.1 0 0 1 3 3l-2.5 2.5-3-3z"/><path d="M15 7.5 6 16.5 5 20l3.5-1 9-9"/>',
   measure: '<path d="M3 15l12-12 6 6-12 12z"/><path d="M7 11l2 2M10 8l1.5 1.5M13 5l2 2"/><path d="M3 21h4M3 19v4" stroke-width="1.4"/>',
   stamp: '<path d="M9 3h6l-1 7h-4z"/><path d="M4 14a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v3H4z"/><path d="M5 21h14"/>',
   addpdf: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v7M8.5 14.5h7"/>',
@@ -33,7 +34,7 @@ const svg = (name, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="
 const COLORS = ['#000000', '#5f6368', '#1f5fd6', '#0b8043', '#d32f2f', '#e8710a', '#8e24aa', '#00838f', '#ffd400', '#7cb342', '#f06292', '#ffffff'];
 const ISO = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 const KIND_LABEL = { solid: 'Linie', dash: 'Strich', dashdot: 'Strichpunkt', marker: 'Marker' };
-const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text', measure: 'Messen', stamp: 'Stempel', cover: 'Abdecken' };
+const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text', measure: 'Messen', stamp: 'Stempel', cover: 'Abdecken (Wischen)' };
 const TEXT_H = [2.5, 3.5, 5, 7, 10]; // ISO 3098 Schrifthöhen (mm)
 const CAP = 0.718; // Versalhöhe Helvetica
 const fsFromH = (h) => mm2pt(h) / CAP;
@@ -42,6 +43,10 @@ const hFromFs = (fs) => pt2mm(fs * CAP);
 const W_MIN = 0.02, W_MAX = 5; // mm
 const sliderToMm = (v) => W_MIN * Math.pow(W_MAX / W_MIN, v / 1000);
 const mmToSlider = (mm) => Math.round((1000 * Math.log(mm / W_MIN)) / Math.log(W_MAX / W_MIN));
+// Bereich je Werkzeug: Stifte fein, Abdeck-Pinsel breit
+const rangeOf = (s) => (s && s.type === 'cover' ? [0.5, 40] : [W_MIN, W_MAX]);
+const toMm = (v, s) => { const [a, b] = rangeOf(s); return a * Math.pow(b / a, v / 1000); };
+const toSl = (mm, s) => { const [a, b] = rangeOf(s); mm = Math.max(a, Math.min(b, mm)); return Math.round((1000 * Math.log(mm / a)) / Math.log(b / a)); };
 const fmtMm = (mm) => (mm < 0.1 ? mm.toFixed(3) : mm < 1 ? mm.toFixed(2) : mm.toFixed(1)).replace('.', ',');
 
 let uid = 0;
@@ -49,6 +54,7 @@ const newId = () => 's' + Date.now().toString(36) + (uid++);
 
 function defaultSlots() {
   return [
+    { id: newId(), type: 'cover', c: '#ffffff', w: mm2pt(5), magnet: false },
     { id: newId(), type: 'pen', k: 'solid', c: '#000000', w: mm2pt(0.35) },
     { id: newId(), type: 'pen', k: 'solid', c: '#1f5fd6', w: mm2pt(0.25) },
     { id: newId(), type: 'pen', k: 'solid', c: '#d32f2f', w: mm2pt(0.5) },
@@ -62,20 +68,27 @@ function defaultSlots() {
     { id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) },
     { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) },
     { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 },
-    { id: newId(), type: 'cover', mode: 'lasso', c: '#ffffff' },
   ];
 }
 
 export function initUI(app) {
   const { S } = app;
   let slots = lsGet('slots', null) || defaultSlots();
-  let activeId = lsGet('activeSlot', slots[0].id);
+  let activeId = lsGet('activeSlot', (slots.find((s) => s.type === 'pen') || slots[0]).id);
   let lastPenId = lsGet('lastPen', slots.find((s) => s.type === 'pen')?.id);
   if (!slots.find((s) => s.id === activeId)) activeId = slots[0].id;
   // Update: Text-Werkzeug für bestehende Leisten ergänzen
   if (!lsGet('mig2', false)) {
     if (!slots.some((s) => s.type === 'text')) slots.push({ id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) });
     lsSet('mig2', true);
+    lsSet('slots', slots);
+  }
+  if (!lsGet('mig6', false)) {
+    const old = slots.filter((s) => s.type === 'cover');
+    slots = slots.filter((s) => s.type !== 'cover');
+    const base = old[0] || {};
+    slots.unshift({ id: base.id || newId(), type: 'cover', c: base.c || '#ffffff', w: mm2pt(5), magnet: false });
+    lsSet('mig6', true); lsSet('mig5', true);
     lsSet('slots', slots);
   }
   if (!lsGet('mig5', false)) {
@@ -103,7 +116,7 @@ export function initUI(app) {
   const activeSlot = () => slots.find((s) => s.id === activeId) || slots[0];
   const penSlot = () => {
     const a = activeSlot();
-    if (a.type === 'pen') return a;
+    if (a.type === 'pen' || a.type === 'cover') return a;
     return slots.find((s) => s.id === lastPenId) || slots.find((s) => s.type === 'pen');
   };
 
@@ -179,7 +192,10 @@ export function initUI(app) {
       return st && st.img ? `<img class="stth" src="${st.img.src}" alt=""><span class="wl">${Math.round(s.wmm || 60)} mm</span>` : svg('stamp', 'class="ic"');
     }
     if (s.type === 'area') return svg(s.mode === 'lasso' ? 'arealasso' : 'area', 'class="ic"');
-    if (s.type === 'cover') return `${svg('cover', 'class="ic"')}<svg class="sw" viewBox="0 0 30 8"><rect x="4" y="1" width="22" height="6" rx="1.5" fill="${s.c || '#ffffff'}" stroke="#888" stroke-width="0.8"/></svg>`;
+    if (s.type === 'cover') {
+      const sw = Math.max(2, Math.min(7, pt2mm(s.w || 14) / 2.5 + 2));
+      return `${svg('cover', 'class="ic"')}${s.magnet ? '<span class="mag">🧲</span>' : ''}<svg class="sw" viewBox="0 0 30 8"><line x1="4" y1="4" x2="26" y2="4" stroke="${s.c || '#ffffff'}" stroke-width="${sw}" stroke-linecap="round"/><line x1="4" y1="4" x2="26" y2="4" stroke="#888" stroke-width="${sw + 1}" stroke-linecap="round" stroke-opacity="0.35"/></svg><span class="wl">${fmtMm(pt2mm(s.w || 14))}</span>`;
+    }
     return svg(s.type, 'class="ic"');
   }
 
@@ -230,7 +246,7 @@ export function initUI(app) {
   slider.oninput = () => {
     const p = penSlot();
     if (!p) return;
-    p.w = mm2pt(sliderToMm(+slider.value));
+    p.w = mm2pt(toMm(+slider.value, p));
     wLabel.textContent = fmtMm(pt2mm(p.w));
     saveSlots();
     renderSlotsSoon();
@@ -241,12 +257,12 @@ export function initUI(app) {
 
   function syncWidthUI() {
     const p = penSlot();
-    if (p) { slider.value = mmToSlider(Math.max(W_MIN, Math.min(W_MAX, pt2mm(p.w)))); wLabel.textContent = fmtMm(pt2mm(p.w)); }
+    if (p) { slider.value = toSl(pt2mm(p.w), p); wLabel.textContent = fmtMm(pt2mm(p.w)); }
   }
   function setPenWidthMm(mm) {
     const p = penSlot();
     if (!p) return;
-    mm = Math.max(0.005, Math.min(20, mm));
+    mm = Math.max(0.005, Math.min(p.type === 'cover' ? 60 : 20, mm));
     p.w = mm2pt(mm);
     saveSlots();
     refresh();
@@ -256,8 +272,8 @@ export function initUI(app) {
     const p = penSlot();
     if (!p) return;
     const el = openPopover(anchor, `
-      <div class="pt">Strichstärke (mm)</div>
-      <div class="row chips">${ISO.map((v) => `<button class="chip" data-v="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
+      <div class="pt">${p.type === 'cover' ? 'Pinselbreite' : 'Strichstärke'} (mm)</div>
+      <div class="row chips">${(p.type === 'cover' ? [2, 5, 10, 15, 20, 30] : ISO).map((v) => `<button class="chip" data-v="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
       <div class="row">
         <button class="step" data-d="-0.01">−</button>
         <input id="wNum" type="number" inputmode="decimal" step="0.005" min="0.005" max="20" value="${pt2mm(p.w).toFixed(3)}">
@@ -338,9 +354,20 @@ export function initUI(app) {
         <div class="hint">Auf die Seite tippen = Stempel setzen. Gesetzten Stempel antippen = auswählen, dann verschieben oder am blauen Punkt größer/kleiner ziehen. Tipp: PNG mit transparentem Hintergrund verwenden.</div>`;
     }
     if (s.type === 'cover') {
-      html += `<div class="row seg"><button data-am="lasso" class="${s.mode !== 'rect' ? 'on' : ''}">Freihand</button><button data-am="rect" class="${s.mode === 'rect' ? 'on' : ''}">Rechteck</button></div>
-        <div class="row colors">${COLORS.map((c) => `<button class="col${(s.c || '#ffffff') === c ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}</div>
-        <div class="hint">Fläche umfahren = dort alles entfernen: Der Plan wird sauber abgedeckt, eingefügte Bereiche bekommen ein echtes Loch, eigene Striche werden abgeschnitten. Was du danach zeichnest, liegt immer darüber. Besser als mit weißem Stift zu malen: keine Lücken in Linien, kleinere Datei.</div>`;
+      const mm = pt2mm(s.w || mm2pt(5));
+      html += `<div class="row pick">
+          <button class="pipette" data-pick="1" title="Farbe im Plan aufnehmen">${svg('pipette')}<span>Pipette</span></button>
+          <span class="swatch" style="background:${s.c || '#ffffff'}"></span><span class="lbl">${(s.c || '#ffffff').toUpperCase()}</span>
+          ${s.c && s.c !== '#ffffff' ? '<button class="pipette" data-white="1" title="Zurück auf Weiß">Weiß</button>' : ''}
+          <button class="magnet${s.magnet ? ' on' : ''}" data-mag="1" title="Nur die aufgenommene Farbe entfernen">🧲 <span>${s.magnet ? 'Magnet an' : 'Magnet aus'}</span></button>
+        </div>
+        <div class="pt small">Pinselbreite</div>
+        <div class="row"><input id="cW" type="range" min="0" max="1000" step="1" value="${toSl(mm, s)}"><span id="cWv" class="val">${fmtMm(mm)} mm</span></div>
+        <div class="row chips">${[2, 5, 10, 15, 20, 30].map((v) => `<button class="chip${Math.abs(mm - v) < 0.01 ? ' on' : ''}" data-cw="${v}">${v}</button>`).join('')}</div>
+        <div class="row${s.magnet ? '' : ' dim'}"><span class="lbl">Toleranz</span><input id="cT" type="range" min="10" max="140" value="${s.tol || 48}"><span id="cTv" class="lbl">${s.tol || 48}</span></div>
+        <div class="hint">${s.magnet
+          ? 'Magnet an: Überstreichen entfernt nur Linien und Text in der aufgenommenen Farbe – alles andere bleibt (auch im Export als Vektor).'
+          : 'Wie ein Stift über die Stellen wischen, die verschwinden sollen. Die Fläche wird mit der aufgenommenen Farbe abgedeckt (Standard: Weiß). Eingefügte Bereiche bekommen ein echtes Loch, eigene Striche werden abgeschnitten. Was du danach zeichnest, liegt darüber.'}</div>`;
     }
     if (s.type === 'area') {
       html += `<div class="row seg"><button data-am="rect" class="${s.mode !== 'lasso' ? 'on' : ''}">Rechteck</button><button data-am="lasso" class="${s.mode === 'lasso' ? 'on' : ''}">Freihand (Lasso)</button></div>
@@ -387,6 +414,24 @@ export function initUI(app) {
     const pFa = el.querySelector('#pFa');
     if (pFa) pFa.oninput = () => { s.fa = +pFa.value / 100; el.querySelector('#pFav').textContent = pFa.value + ' %'; saveSlots(); renderSlotsSoon(); };
     el.querySelectorAll('[data-th]').forEach((b) => (b.onclick = () => { s.fs = fsFromH(+b.dataset.th); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
+    const pk = el.querySelector('[data-pick]');
+    if (pk) pk.onclick = () => {
+      closePopovers();
+      app.startPick((hex) => { s.c = hex; saveSlots(); refresh(); toast(`Farbe ${hex.toUpperCase()} aufgenommen${s.magnet ? ' – Magnet entfernt nur diese Farbe' : ''}`, 2500); });
+    };
+    const wh = el.querySelector('[data-white]');
+    if (wh) wh.onclick = () => { s.c = '#ffffff'; if (s.magnet) s.magnet = false; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); };
+    const mg = el.querySelector('[data-mag]');
+    if (mg) mg.onclick = () => {
+      s.magnet = !s.magnet;
+      if (s.magnet && (!s.c || s.c === '#ffffff')) toast('Tipp: Erst mit der Pipette die Farbe aufnehmen, die entfernt werden soll', 3500);
+      saveSlots(); refresh(); openSlotEditor(s, anchorFor(s));
+    };
+    const cW = el.querySelector('#cW');
+    if (cW) cW.oninput = () => { s.w = mm2pt(toMm(+cW.value, s)); el.querySelector('#cWv').textContent = fmtMm(pt2mm(s.w)) + ' mm'; saveSlots(); syncWidthUI(); renderSlotsSoon(); };
+    el.querySelectorAll('[data-cw]').forEach((b) => (b.onclick = () => { s.w = mm2pt(+b.dataset.cw); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
+    const cT = el.querySelector('#cT');
+    if (cT) cT.oninput = () => { s.tol = +cT.value; el.querySelector('#cTv').textContent = cT.value; saveSlots(); };
     el.querySelectorAll('[data-am]').forEach((b) => (b.onclick = () => { s.mode = b.dataset.am; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
     const sb = el.querySelector('[data-scale]');
     if (sb) sb.onclick = () => { closePopovers(); app.openScaleDialog(); };
@@ -442,7 +487,7 @@ export function initUI(app) {
           : t === 'text' ? { id: newId(), type: 'text', c: p ? p.c : '#000000', fs: fsFromH(3.5) }
             : t === 'measure' ? { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) }
               : t === 'stamp' ? { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 }
-                : t === 'cover' ? { id: newId(), type: 'cover', mode: 'lasso', c: '#ffffff' } : { id: newId(), type: t };
+                : t === 'cover' ? { id: newId(), type: 'cover', c: '#ffffff', w: mm2pt(5), magnet: false } : { id: newId(), type: t };
       slots.push(s);
       activeId = s.id;
       if (t === 'pen') lastPenId = s.id;
@@ -768,8 +813,8 @@ export function initUI(app) {
   function refresh() {
     renderSlots();
     const p = penSlot();
-    if (p) { slider.value = mmToSlider(Math.max(W_MIN, Math.min(W_MAX, pt2mm(p.w)))); wLabel.textContent = fmtMm(pt2mm(p.w)); }
-    $('wBox').classList.toggle('dim', activeSlot().type !== 'pen');
+    if (p) { slider.value = toSl(pt2mm(p.w), p); wLabel.textContent = fmtMm(pt2mm(p.w)); }
+    $('wBox').classList.toggle('dim', activeSlot().type !== 'pen' && activeSlot().type !== 'cover');
     $('bUndo').disabled = !S.undo.length;
     $('bRedo').disabled = !S.redo.length;
     $('bGrid').classList.toggle('on', !!S.settings.grid);

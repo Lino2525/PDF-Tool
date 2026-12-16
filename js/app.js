@@ -10,6 +10,7 @@ import { exportPdf, blankPdf, mergeInto, ATTACH_DATA, ATTACH_ORIGINAL } from './
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
 import { initUI } from './ui.js';
 import { loadStamps, getStamp, setStampListener, stampPayload, importPayload } from './stamps.js';
+import { capsulePolys, cutItemByBrush, polysToClip, hexRgb } from './items.js';
 import { setImageResolver, measureGeom, rotateItem, drawClipCanvas, isEditable, handlesOf, applyHandle, keyPoints, handleNeighbor, shapeInfo, canFill } from './items.js';
 
 const $ = (id) => document.getElementById(id);
@@ -265,13 +266,28 @@ async function renderDetail() {
 
 // ---------------------------------------------------------------- Ausschnitt-Cache (für eingefügte PDF-Bereiche)
 const clipCache = new Map();
-function clipKey(it) { return `${it.src}:${round3(it.sx)}:${round3(it.sy)}:${round3(it.sw)}:${round3(it.sh)}`; }
+function clipKey(it) { return `${it.src}:${round3(it.sx)}:${round3(it.sy)}:${round3(it.sw)}:${round3(it.sh)}:${(it.excl || []).join(',')}:${it.tol || ''}`; }
+// Magnet: Pixel in den ausgeschlossenen Farben durchsichtig machen (nur für die Anzeige; der Export filtert als Vektor)
+function removeColors(canvas, excl, tol) {
+  const ctx = canvas.getContext('2d');
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data, E = excl.map(hexRgb), t2 = tol * tol;
+  for (let i = 0; i < d.length; i += 4) {
+    if (!d[i + 3]) continue;
+    for (const e of E) {
+      const dr = d[i] - e[0], dg = d[i + 1] - e[1], db = d[i + 2] - e[2];
+      if (dr * dr + dg * dg + db * db <= t2) { d[i + 3] = 0; break; }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
 function drawClip(ctx, it) {
   const key = clipKey(it);
   const need = Math.min(it.s * S.view.s * S.dpr * 1.25, Math.sqrt(6e6 / Math.max(1, it.sw * it.sh)), 12);
   let e = clipCache.get(key);
   if (e && e.canvas) drawClipCanvas(ctx, it, e.canvas);
-  else {
+  else if (!it.excl) {
     ctx.save();
     ctx.translate(it.x, it.y);
     if (it.rot) ctx.rotate(it.rot);
@@ -289,6 +305,7 @@ function drawClip(ctx, it) {
     job.promise.then((canvas) => {
       if (S.doc !== doc) return releaseCanvas(canvas);
       releaseCanvas(old);
+      if (it.excl && it.excl.length) removeColors(canvas, it.excl, it.tol || 48);
       clipCache.set(key, { canvas, scale: need });
       invalidate('ink');
     }).catch(() => {});
@@ -565,10 +582,12 @@ function drawLive() {
     label(x, drag.sx, drag.sy, measureGeom(it).str);
   } else if (drag.type === 'cover') {
     x.setTransform(...pageMatrix(drag.p));
-    const P = drag.poly;
-    x.beginPath(); for (let k = 0; k < P.length; k += 2) k ? x.lineTo(P[k], P[k + 1]) : x.moveTo(P[k], P[k + 1]); x.closePath();
-    x.fillStyle = drag.slot.c && drag.slot.c !== '#ffffff' ? drag.slot.c : 'rgba(255,255,255,0.92)'; x.fill();
-    x.setLineDash([5 / S.view.s, 4 / S.view.s]); x.lineWidth = 1.3 / S.view.s; x.strokeStyle = '#e8710a'; x.stroke();
+    const P = drag.pts, w = drag.slot.w || mm2pt(5);
+    x.beginPath(); x.moveTo(P[0], P[1]); for (let k = 2; k < P.length; k += 2) x.lineTo(P[k], P[k + 1]);
+    if (P.length === 2) x.lineTo(P[0] + 0.01, P[1]);
+    x.lineCap = 'round'; x.lineJoin = 'round';
+    x.lineWidth = w + 3 / S.view.s; x.strokeStyle = drag.slot.magnet ? '#1a73e8' : '#e8710a'; x.stroke();
+    x.lineWidth = w; x.strokeStyle = drag.slot.magnet ? 'rgba(255,255,255,0.75)' : (drag.slot.c || '#ffffff'); x.stroke();
   } else if (drag.type === 'lasso') {
     x.setTransform(...mul([S.dpr, 0, 0, S.dpr, 0, 0], S.V));
     x.beginPath();
@@ -801,13 +820,17 @@ function areaClipboard() {
   const items = [base];
   const seg = pxToPage(1.5);
   for (const it of S.ann[p]) {
-    if (it.k === 'cover') {
+    if (it.k === 'cover' && it.t === 's') {
       // abgedeckte Stellen des Plans auch in der Kopie verdecken (als Loch)
       const b = bbox(it);
-      if (b[2] >= R[0] && b[0] <= R[2] && b[3] >= R[1] && b[1] <= R[3]) (base.holes = base.holes || []).push(it.pts.map(round3));
+      if (b[2] >= R[0] && b[0] <= R[2] && b[3] >= R[1] && b[1] <= R[3]) {
+        base.holes = base.holes || [];
+        if (it.z) base.holes.push(it.pts.map(round3)); else base.holes.push(...capsulePolys(it.pts, it.w / 2));
+      }
       continue;
     }
-    items.push(...(poly ? clipItemToPoly(it, poly, seg) : clipItemToRect(it, R, seg)));
+    const src = it.k === 'cover' ? (() => { const c = { ...it }; delete c.k; return c; })() : it; // Magnet-Rest normal einreihen
+    items.push(...(poly ? clipItemToPoly(src, poly, seg) : clipItemToRect(src, R, seg)));
   }
   return { items: items.map((it) => translateItem(it, -R[0], -R[1])), w: R[2] - R[0], h: R[3] - R[1] };
 }
@@ -1269,37 +1292,106 @@ function endStamp(d) {
   setSelection([{ p: d.p, it }]);
 }
 
-// ---------- Abdecken: Fläche leeren
+// ---------- Abdecken (Pinsel) und Magnet
+const MAG_TOL = 48;
 function startCover(e, sx, sy, slot) {
   const [dx, dy] = screenToDoc(sx, sy);
   const p = pageFor(dx, dy);
-  const pg = S.doc.pages[p];
-  const lx = Math.max(0, Math.min(pg.w, dx - pg.ox)), ly = Math.max(0, Math.min(pg.h, dy - pg.oy));
-  drag = { type: 'cover', id: e.pointerId, ptype: e.pointerType, p, slot, rect: slot.mode === 'rect', x0: lx, y0: ly, poly: [lx, ly], sx, sy };
+  const [ox, oy] = pageOff(p);
+  drag = { type: 'cover', id: e.pointerId, ptype: e.pointerType, p, slot, pts: [dx - ox, dy - oy], sx, sy };
 }
-function moveCover(sx, sy) {
-  const d = drag, pg = S.doc.pages[d.p];
-  const [a0, b0] = localPt(sx, sy, d.p);
-  const lx = Math.max(-2, Math.min(pg.w + 2, a0)), ly = Math.max(-2, Math.min(pg.h + 2, b0));
-  if (d.rect) d.poly = [d.x0, d.y0, lx, d.y0, lx, ly, d.x0, ly];
-  else { const n = d.poly.length; if (dist(d.poly[n - 2], d.poly[n - 1], lx, ly) > pxToPage(2)) d.poly.push(lx, ly); }
+function moveCover(sx, sy, e) {
+  const d = drag;
+  const add = (x, y) => {
+    const [lx, ly] = localPt(x, y, d.p);
+    const n = d.pts.length;
+    if (dist(d.pts[n - 2], d.pts[n - 1], lx, ly) > pxToPage(0.8)) d.pts.push(lx, ly);
+  };
+  const evs = e && e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  if (evs.length > 1) { const r = stage.getBoundingClientRect(); for (const ce of evs) add(ce.clientX - r.left, ce.clientY - r.top); }
+  else add(sx, sy);
+  d.sx = sx; d.sy = sy;
 }
 function endCover(d) {
-  let poly = d.rect ? d.poly : simplify(d.poly, pxToPage(0.6));
-  const B = boundsOf(poly);
-  if (poly.length < 6 || B[2] - B[0] < pxToPage(4) || B[3] - B[1] < pxToPage(4)) return;
-  poly = poly.map(round3);
+  const sl = d.slot;
+  const w = sl.w || mm2pt(5), r = w / 2;
+  const pts = simplify(d.pts, Math.max(r * 0.12, pxToPage(0.4))).map(round3);
+  const caps = capsulePolys(pts, r);
+  // wieder eingesetzter Plan minimal breiter als die Unterlage -> keine Haarlinien an der Kante
+  const capsOver = capsulePolys(pts, r + Math.max(0.35, pxToPage(1)));
+  const B = boundsOf(capsOver.flat());
+  const magnet = !!(sl.magnet && sl.c);
+  const target = sl.c || '#ffffff';
+  const tol = sl.tol || MAG_TOL;
+  const p = d.p;
   pushUndo();
   const seg = pxToPage(1.2);
   const out = [];
-  for (const it of S.ann[d.p]) {
-    const rep = cutItemByPoly(it, poly, seg);
+  const overlaps = (it) => { const b = bbox(it); return b[2] >= B[0] && b[0] <= B[2] && b[3] >= B[1] && b[1] <= B[3]; };
+  const late = []; // Magnet-Reste früherer Magnete: müssen über die neue Abdeckung
+  const holesForNew = []; // Stellen, die schon abgedeckt sind bzw. von früheren Magneten verwaltet werden
+  const list = S.ann[p];
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (it.t === 'k' && overlaps(it)) {
+      // eingefügter Bereich: echtes Loch; beim Magnet den Rest (ohne Zielfarbe) gleich wieder einsetzen
+      const local = polysToClip(it, caps);
+      out.push({ ...it, holes: [...(it.holes || []), ...local] });
+      if (magnet) {
+        const restore = { ...it, unions: [...(it.unions || []), polysToClip(it, capsOver)], excl: [...new Set([...(it.excl || []), target])], tol };
+        if (it.k === 'cover') { late.push(restore); (it.unions || []).forEach((g) => holesForNew.push(...g)); }
+        else out.push(restore);
+      }
+      continue;
+    }
+    if (magnet && it.k === 'cover' && it.t === 's' && overlaps(it)) {
+      const next = list[i + 1];
+      const isMagnetBase = next && next.t === 'k' && next.k === 'cover';
+      if (!isMagnetBase) holesForNew.push(...(it.z ? [it.pts.map(round3)] : capsulePolys(it.pts, it.w / 2)));
+    }
+    const rep = cutItemByBrush(it, pts, r, seg, magnet ? target : null, tol);
     if (rep) out.push(...rep); else out.push(it);
   }
-  const col = d.slot.c || '#ffffff';
-  out.push({ t: 's', pts: poly, z: 1, p: 1, w: 0, c: col, f: col, fa: 1, k: 'cover' });
-  S.ann[d.p] = out;
+  // Original-Plan: weiße (bzw. gewählte) Abdeckung im Abdeck-Layer
+  out.push({ t: 's', pts, w, c: magnet ? '#ffffff' : target, k: 'cover' });
+  if (magnet) {
+    // ... und darüber den Plan ohne die Zielfarbe wieder einsetzen (nur in der überstrichenen Fläche)
+    const pg = S.doc.pages[p];
+    const R = [Math.max(0, B[0]), Math.max(0, B[1]), Math.min(pg.w, B[2]), Math.min(pg.h, B[3])];
+    if (R[2] > R[0] && R[3] > R[1]) {
+      const restore = { t: 'k', src: p, sx: R[0], sy: R[1], sw: R[2] - R[0], sh: R[3] - R[1], x: R[0], y: R[1], s: 1, unions: [capsOver], excl: [target], tol, k: 'cover' };
+      if (holesForNew.length) restore.holes = holesForNew;
+      out.push(restore);
+    }
+    out.push(...late);
+  }
+  S.ann[p] = out;
   changed();
+}
+
+// ---------- Pipette: Farbe aus der Darstellung aufnehmen
+let pickCb = null;
+export function startPick(cb) { pickCb = cb; ui.toast('Pipette: Tippe auf die Farbe im Plan', 3000); }
+function sampleColor(sx, sy) {
+  const D = S.dpr, X = Math.round(sx * D), Y = Math.round(sy * D), R = 3;
+  const c = document.createElement('canvas');
+  c.width = c.height = 2 * R + 1;
+  const x = c.getContext('2d');
+  x.fillStyle = '#d5d8dd'; x.fillRect(0, 0, c.width, c.height);
+  for (const cv of [cBase, cDetail.style.visibility === 'visible' ? cDetail : null, cInk]) if (cv) x.drawImage(cv, X - R, Y - R, c.width, c.height, 0, 0, c.width, c.height);
+  const d = x.getImageData(0, 0, c.width, c.height).data;
+  const at = (i, j) => { const k = (j * c.width + i) * 4; return [d[k], d[k + 1], d[k + 2]]; };
+  let best = at(R, R);
+  // dünne Linien: wenn die Mitte fast weiß ist, die "kräftigste" Farbe in der Nähe nehmen
+  if (best[0] + best[1] + best[2] > 3 * 225) {
+    let score = -1;
+    for (let j = 0; j < c.width; j++) for (let i = 0; i < c.width; i++) {
+      const q = at(i, j), s = 765 - (q[0] + q[1] + q[2]);
+      if (s > score) { score = s; best = q; }
+    }
+    if (score < 60) best = at(R, R);
+  }
+  return '#' + best.map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
 // Radierer
@@ -1484,7 +1576,7 @@ function moveAction(sx, sy, e) {
   else if (d.type === 'area') moveArea(sx, sy);
   else if (d.type === 'text' || d.type === 'stamp') { d.sx = sx; d.sy = sy; }
   else if (d.type === 'measure') moveMeasure(sx, sy);
-  else if (d.type === 'cover') moveCover(sx, sy);
+  else if (d.type === 'cover') moveCover(sx, sy, e);
   else if (d.type === 'mhandle') { moveHandleDrag(sx, sy); invalidate('ink'); }
   invalidate('live');
   if (d.type === 'seldrag') invalidate('ink');
@@ -1623,6 +1715,12 @@ function evPos(e) {
 stage.addEventListener('pointerdown', (e) => {
   if (!S.doc) return;
   const [sx, sy] = evPos(e);
+  if (pickCb && (e.pointerType !== 'touch' || touchList().length === 0)) {
+    e.preventDefault();
+    const cb = pickCb; pickCb = null;
+    cb(sampleColor(sx, sy));
+    return;
+  }
   try { stage.setPointerCapture(e.pointerId); } catch { /* */ }
   pointers.set(e.pointerId, { x: sx, y: sy, type: e.pointerType });
   e.preventDefault();
@@ -1917,7 +2015,7 @@ async function restore() {
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
   addDocument, toggleSideBySide, goToPage, currentPage,
-  rotateSelection,
+  rotateSelection, startPick,
   copyArea, duplicateArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
   cancelMeasure: () => { S.mPending = null; invalidate('live'); }, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,

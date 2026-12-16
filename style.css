@@ -214,3 +214,11 @@ button { font: inherit; color: inherit; touch-action: manipulation; }
   border: 0; background: #3d8bfd; color: #fff; font-weight: 700; padding: 12px 18px; border-radius: 14px;
   box-shadow: 0 10px 30px rgba(0,0,0,.35); cursor: pointer;
 }
+
+/* ---------- v6: Abdecken mit Pipette/Magnet */
+.slot .mag { position: absolute; top: 2px; right: 2px; font-size: 10px; line-height: 1; }
+.pop .row.pick { gap: 8px; flex-wrap: wrap; }
+.pop .pipette, .pop .magnet { display: flex; align-items: center; gap: 6px; border: 0; background: #353b43; padding: 8px 10px; border-radius: 9px; cursor: pointer; white-space: nowrap; }
+.pop .pipette svg { width: 18px; height: 18px; }
+.pop .magnet.on { background: var(--accent); color: #fff; }
+.pop .swatch { width: 28px; height: 28px; border-radius: 8px; border: 2px solid rgba(255,255,255,.35); flex: 0 0 auto; }

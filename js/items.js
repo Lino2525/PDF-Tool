@@ -220,6 +220,18 @@ export function drawClipCanvas(ctx, it, canvas) {
     }
     ctx.closePath(); ctx.clip('evenodd');
   }
+  // Magnet-Wiederherstellung: nur innerhalb der überstrichenen Fläche (Vereinigung der Pinsel-Stücke)
+  for (const group of it.unions || []) {
+    ctx.beginPath();
+    for (const poly of group) {
+      for (let k = 0; k < poly.length; k += 2) {
+        const X = (poly[k] - it.sx) * it.s, Y = (poly[k + 1] - it.sy) * it.s;
+        k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
+      }
+      ctx.closePath();
+    }
+    ctx.clip('nonzero');
+  }
   ctx.drawImage(canvas, 0, 0, it.sw * it.s, it.sh * it.s);
   ctx.restore();
 }
@@ -258,8 +270,15 @@ export function strokeItem(ctx, it, minW, colorOverride) {
   if (it.t === 'x') return drawText(ctx, it, colorOverride);
   if (it.t === 'm') return drawMeasure(ctx, it, minW, colorOverride);
   if (it.t === 'i') return drawImageItem(ctx, it);
-  if (it.k === 'cover') {
-    ctx.save(); ctx.fillStyle = colorOverride || it.f || '#ffffff'; ctx.fill(path2d(it)); ctx.restore();
+  if (it.k === 'cover' && it.t === 's') {
+    ctx.save();
+    if (it.z) { ctx.fillStyle = colorOverride || it.f || '#ffffff'; ctx.fill(path2d(it)); }
+    else { // Abdeck-Pinsel
+      ctx.strokeStyle = colorOverride || it.c || '#ffffff';
+      ctx.lineWidth = it.w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      ctx.stroke(path2d(it));
+    }
+    ctx.restore();
     return;
   }
   ctx.save();
@@ -632,6 +651,62 @@ export function shapeInfo(it) {
   return '';
 }
 
+// ---------- Abdeck-Pinsel
+export function hexRgb(hex) { const v = parseInt(String(hex).slice(1), 16); return [(v >> 16) & 255, (v >> 8) & 255, v & 255]; }
+export function colorClose(a, b, tol) {
+  const A = hexRgb(a), B = hexRgb(b);
+  return Math.hypot(A[0] - B[0], A[1] - B[1], A[2] - B[2]) <= tol;
+}
+function signedArea(p) { let s = 0; for (let i = 0, j = p.length - 2; i < p.length; j = i, i += 2) s += (p[j] - p[i]) * (p[j + 1] + p[i + 1]); return s; }
+// Pinselstrich -> Liste konvexer "Kapsel"-Polygone (gleiche Umlaufrichtung, Vereinigung = Pinselfläche)
+export function capsulePolys(pts, r) {
+  const out = [];
+  const N = 8;
+  const cap = (x, y, a0, list) => { for (let k = 0; k <= N; k++) { const a = a0 + (Math.PI * k) / N; list.push(x + r * Math.cos(a), y + r * Math.sin(a)); } };
+  if (pts.length < 4) {
+    const c = [];
+    for (let k = 0; k < 2 * N; k++) { const a = (Math.PI * k) / N; c.push(pts[0] + r * Math.cos(a), pts[1] + r * Math.sin(a)); }
+    out.push(c);
+  }
+  for (let i = 2; i < pts.length; i += 2) {
+    const ax = pts[i - 2], ay = pts[i - 1], bx = pts[i], by = pts[i + 1];
+    const th = Math.atan2(by - ay, bx - ax);
+    const poly = [];
+    cap(bx, by, th - Math.PI / 2, poly);
+    cap(ax, ay, th + Math.PI / 2, poly);
+    out.push(poly);
+  }
+  return out.map((p) => (signedArea(p) < 0 ? reversePoly(p) : p).map(round3));
+}
+function reversePoly(p) { const o = []; for (let i = p.length - 2; i >= 0; i -= 2) o.push(p[i], p[i + 1]); return o; }
+export function distToPolyline(x, y, pts) {
+  if (pts.length < 4) return dist(x, y, pts[0], pts[1]);
+  let d = Infinity;
+  for (let i = 2; i < pts.length; i += 2) d = Math.min(d, distToSeg(x, y, pts[i - 2], pts[i - 1], pts[i], pts[i + 1]));
+  return d;
+}
+// Eigene Striche/Formen innerhalb des Pinsels abschneiden (optional nur passende Farbe)
+export function cutItemByBrush(it, pts, r, segLen, onlyColor, tol) {
+  if (it.t === 'x' || it.t === 'm' || it.t === 'i' || it.t === 'k' || it.k === 'cover') return null;
+  if (onlyColor && !colorClose(it.c, onlyColor, tol)) return null;
+  const R = boundsOf(pts), b = bbox(it);
+  if (b[2] < R[0] - r || b[0] > R[2] + r || b[3] < R[1] - r || b[1] > R[3] + r) return null;
+  const dense = densify(toPolyline(it, segLen), segLen);
+  const parts = [];
+  let cur = [], cut = false;
+  for (let i = 0; i < dense.length; i += 2) {
+    if (distToPolyline(dense[i], dense[i + 1], pts) > r) cur.push(dense[i], dense[i + 1]);
+    else { cut = true; if (cur.length >= 4) parts.push(cur); cur = []; }
+  }
+  if (!cut) return null;
+  if (cur.length >= 4) parts.push(cur);
+  return parts.map((q) => ({ t: 's', pts: q.map(round3), w: it.w, c: it.c, k: it.k, p: 1 }));
+}
+// Kapseln (Seitenkoordinaten) in Quellkoordinaten eines Ausschnitts umrechnen
+export function polysToClip(it, polys) {
+  return polys.map((poly) => { const o = []; for (let i = 0; i < poly.length; i += 2) o.push(...destToClip(it, poly[i], poly[i + 1])); return o.map(round3); });
+}
+
 // Abdecken: Teile eines Objekts innerhalb der Fläche entfernen.
 // Rückgabe null = unverändert, sonst Ersatzliste.
 export function cutItemByPoly(it, poly, segLen) {
@@ -656,10 +731,11 @@ export function cutItemByPoly(it, poly, segLen) {
 }
 
 // Kompakte Serialisierung (3 Nachkommastellen)
+const ser = (v) => (Array.isArray(v) ? v.map(ser) : typeof v === 'number' ? round3(v) : v);
 export function serialize(it) {
   const o = {};
   for (const [k, v] of Object.entries(it)) {
-    if (Array.isArray(v)) o[k] = v.map((x) => (Array.isArray(x) ? x.map(round3) : round3(x)));
+    if (Array.isArray(v)) o[k] = v.map(ser);
     else if (typeof v === 'number') o[k] = k === 'src' ? v : Math.round(v * 100000) / 100000;
     else o[k] = v;
   }

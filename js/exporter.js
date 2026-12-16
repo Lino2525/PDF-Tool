@@ -10,7 +10,7 @@ import {
 } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { inv, mul, apply, translate, simplify } from './geom.js';
 import { tokenizeOps, filterOps } from './contentfilter.js';
-import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom, clipToDest } from './items.js';
+import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom, clipToDest, hexRgb } from './items.js';
 
 export const ATTACH_ORIGINAL = 'pdftool-original.pdf';
 export const ATTACH_DATA = 'pdftool-data.json';
@@ -83,9 +83,10 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage, pag
     const cs = [[it.sx, it.sy], [it.sx + it.sw, it.sy], [it.sx + it.sw, it.sy + it.sh], [it.sx, it.sy + it.sh]].map(([x, y]) => apply(iv, x, y));
     const xs = cs.map((p) => p[0]), ys = cs.map((p) => p[1]);
     const R = [Math.min(...xs) - 1, Math.min(...ys) - 1, Math.max(...xs) + 1, Math.max(...ys) + 1].map(r4);
-    const key = `${it.src}|${R.join(',')}`;
+    const excl = (it.excl || []).map(hexRgb);
+    const key = `${it.src}|${R.join(',')}|${(it.excl || []).join(',')}|${it.tol || 48}`;
     if (formCache.has(key)) return formCache.get(key);
-    const body = filterOps(info.text, info.ops, R);
+    const body = filterOps(info.text, info.ops, R, excl, it.tol || 48);
     const bytes = new Uint8Array(body.length);
     for (let k = 0; k < body.length; k++) bytes[k] = body.charCodeAt(k) & 255;
     const stream = out.context.flateStream(bytes, { Type: 'XObject', Subtype: 'Form', BBox: R, Resources: info.res });
@@ -129,7 +130,9 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage, pag
         const sp = pages[it.src];
         // Nur der Inhalt im Ausschnitt wird übernommen (schnelle Anzeige, kleine Datei).
         // Fallback: ganze Quellseite einmal einbetten und wiederverwenden.
+        // Ausschnitte mit Magnet-Farben brauchen den Filter zwingend (sonst würde die Farbe wieder auftauchen)
         const formRef = clipForm(it);
+        if (!formRef && it.excl && it.excl.length) continue;
         let name;
         if (formRef) {
           name = clipNames.get(formRef);
@@ -159,6 +162,17 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage, pag
           ops.push(moveTo(X0, Y0), lineTo(X1, Y0), lineTo(X1, Y1), lineTo(X0, Y1), closePath());
           hp.forEach(([X, Y], k) => ops.push(k ? lineTo(X, Y) : moveTo(X, Y)));
           ops.push(closePath(), clipEvenOdd(), endPath());
+        }
+        // Magnet: nur innerhalb der überstrichenen Fläche (alle Pinsel-Stücke in einem Pfad = Vereinigung)
+        for (const group of it.unions || []) {
+          for (const poly of group) {
+            for (let k = 0; k < poly.length; k += 2) {
+              const [X, Y] = clipToDest(it, poly[k], poly[k + 1]).map(r4);
+              ops.push(k ? lineTo(X, Y) : moveTo(X, Y));
+            }
+            ops.push(closePath());
+          }
+          ops.push(clip(), endPath());
         }
         for (const poly of it.polys || []) {
           // Freihand-Fläche als Beschneidungspfad (in Ziel-Seitenkoordinaten)
@@ -246,7 +260,8 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage, pag
         else if (c[0] === 'C') ops.push(appendBezierCurve(...c.slice(1).map(r2)));
         else if (c[0] === 'Z') ops.push(closePath());
       }
-      ops.push(cover ? fill() : filled ? fillAndStroke() : stroke(), popGraphicsState());
+      const coverFill = cover && it.z;
+      ops.push(coverFill ? fill() : cover ? stroke() : filled ? fillAndStroke() : stroke(), popGraphicsState());
     }
     ops.push(popGraphicsState());
     // In Paketen übergeben: Safari begrenzt die Anzahl der Argumente pro Funktionsaufruf
