@@ -4,7 +4,7 @@ import {
   mul, inv, apply, translate, dist, simplify, recognize, pointInPoly, mm2pt, pt2mm, PT_PER_MM, round3,
 } from './geom.js';
 import {
-  strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, serialize,
+  strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, clipItemToPoly, serialize,
 } from './items.js';
 import { exportPdf, blankPdf, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js';
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
@@ -244,7 +244,21 @@ function drawClip(ctx, it) {
   const key = clipKey(it);
   const need = Math.min(it.s * S.view.s * S.dpr * 1.25, Math.sqrt(6e6 / Math.max(1, it.sw * it.sh)), 12);
   let e = clipCache.get(key);
-  if (e && e.canvas) ctx.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
+  if (e && e.canvas) {
+    if (it.polys && it.polys.length) {
+      ctx.save();
+      for (const poly of it.polys) {
+        ctx.beginPath();
+        for (let k = 0; k < poly.length; k += 2) {
+          const X = it.x + (poly[k] - it.sx) * it.s, Y = it.y + (poly[k + 1] - it.sy) * it.s;
+          k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y);
+        }
+        ctx.closePath(); ctx.clip();
+      }
+      ctx.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
+      ctx.restore();
+    } else ctx.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
+  }
   else {
     ctx.save();
     ctx.setLineDash([4 / S.view.s, 4 / S.view.s]);
@@ -478,20 +492,23 @@ function drawLive() {
 
   // Bereich für Kopieren
   if (S.area || (drag && drag.type === 'area')) {
-    const A = drag && drag.type === 'area' ? { p: drag.p, r: drag.r } : S.area;
+    const A = drag && drag.type === 'area' ? { p: drag.p, r: drag.r, poly: drag.poly } : S.area;
     if (A && A.r) {
       x.setTransform(...pageMatrix(A.p));
       const [x0, y0, x1, y1] = A.r;
-      x.fillStyle = 'rgba(26,115,232,0.08)';
-      x.fillRect(x0, y0, x1 - x0, y1 - y0);
+      x.beginPath();
+      if (A.poly) { for (let k = 0; k < A.poly.length; k += 2) k ? x.lineTo(A.poly[k], A.poly[k + 1]) : x.moveTo(A.poly[k], A.poly[k + 1]); x.closePath(); }
+      else x.rect(x0, y0, x1 - x0, y1 - y0);
+      x.fillStyle = 'rgba(26,115,232,0.10)';
+      x.fill();
       x.setLineDash([6 / S.view.s, 4 / S.view.s]);
       x.lineWidth = 1.5 / S.view.s;
       x.strokeStyle = '#1a73e8';
-      x.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      x.stroke();
       x.setLineDash([]);
       x.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
       const [sx, sy] = docToScreen(x1 + pageOff(A.p)[0], y1 + pageOff(A.p)[1]);
-      if (drag && drag.type === 'area') label(x, sx, sy, `${fmt(pt2mm(x1 - x0))} × ${fmt(pt2mm(y1 - y0))} mm`);
+      if (drag && drag.type === 'area' && !drag.poly) label(x, sx, sy, `${fmt(pt2mm(x1 - x0))} × ${fmt(pt2mm(y1 - y0))} mm`);
     }
   }
 
@@ -715,17 +732,34 @@ export function paste() {
 }
 
 // ---------------------------------------------------------------- Bereich kopieren
+function areaClipboard() {
+  const { p, r: R, poly } = S.area;
+  const base = { t: 'k', src: p, sx: R[0], sy: R[1], sw: R[2] - R[0], sh: R[3] - R[1], x: R[0], y: R[1], s: 1 };
+  if (poly) base.polys = [poly.map(round3)];
+  const items = [base];
+  const seg = pxToPage(1.5);
+  for (const it of S.ann[p]) items.push(...(poly ? clipItemToPoly(it, poly, seg) : clipItemToRect(it, R, seg)));
+  return { items: items.map((it) => translateItem(it, -R[0], -R[1])), w: R[2] - R[0], h: R[3] - R[1] };
+}
 export function copyArea() {
   if (!S.area) return;
-  const { p, r: R } = S.area;
-  const items = [{ t: 'k', src: p, sx: R[0], sy: R[1], sw: R[2] - R[0], sh: R[3] - R[1], x: R[0], y: R[1], s: 1 }];
-  const seg = pxToPage(1.5);
-  for (const it of S.ann[p]) items.push(...clipItemToRect(it, R, seg));
-  S.clipboard = { items: items.map((it) => translateItem(it, -R[0], -R[1])), w: R[2] - R[0], h: R[3] - R[1] };
+  S.clipboard = areaClipboard();
   S.area = null;
   invalidate('live');
   ui.refresh();
   ui.toast('Bereich kopiert – mit „Einfügen“ platzieren');
+}
+// Fläche direkt daneben einfügen und auswählen (zum Verschieben)
+export function duplicateArea() {
+  if (!S.area) return;
+  const cb = areaClipboard();
+  S.clipboard = cb;
+  const { p, r: R } = S.area;
+  const [ox, oy] = pageOff(p);
+  const off = pxToPage(30);
+  S.area = null;
+  pasteAt(cb, R[0] + ox + off, R[1] + oy + off);
+  ui.toast('Dupliziert – zum Verschieben hineintippen und ziehen');
 }
 
 export function cancelArea() { S.area = null; invalidate('live'); ui.refresh(); }
@@ -737,7 +771,8 @@ export function copyAreaAsImage() {
   const pg = S.doc.pages[p];
   const sw = R[2] - R[0], sh = R[3] - R[1];
   const sc = Math.min(6, Math.sqrt(8e6 / (sw * sh)));
-  const blobPromise = renderToCanvas(pg, sc, [R[0], R[1], sw, sh], false).promise.then((canvas) => {
+  const blobPromise = renderToCanvas(pg, sc, [R[0], R[1], sw, sh], !!S.area.poly).promise.then((canvas) => {
+    if (S.area && S.area.poly) { const c2 = canvas.getContext('2d'); c2.save(); c2.globalCompositeOperation = 'destination-over'; c2.fillStyle = '#fff'; c2.fillRect(0, 0, canvas.width, canvas.height); c2.restore(); }
     const x = canvas.getContext('2d');
     x.setTransform(sc, 0, 0, sc, -R[0] * sc, -R[1] * sc);
     for (const it of S.ann[p]) {
@@ -745,6 +780,13 @@ export function copyAreaAsImage() {
         const e = clipCache.get(clipKey(it));
         if (e && e.canvas) x.drawImage(e.canvas, it.x, it.y, it.sw * it.s, it.sh * it.s);
       } else strokeItem(x, it, 0);
+    }
+    if (S.area && S.area.poly) {
+      const poly = S.area.poly;
+      x.globalCompositeOperation = 'destination-in';
+      x.beginPath();
+      for (let k = 0; k < poly.length; k += 2) k ? x.lineTo(poly[k], poly[k + 1]) : x.moveTo(poly[k], poly[k + 1]);
+      x.closePath(); x.fillStyle = '#000'; x.fill();
     }
     return new Promise((res) => canvas.toBlob((b) => { releaseCanvas(canvas); res(b); }, 'image/png'));
   });
@@ -1238,14 +1280,22 @@ function startArea(e, sx, sy) {
   const pg = S.doc.pages[p];
   const lx = Math.max(0, Math.min(pg.w, dx - pg.ox)), ly = Math.max(0, Math.min(pg.h, dy - pg.oy));
   S.area = null;
-  drag = { type: 'area', id: e.pointerId, ptype: e.pointerType, p, x0: lx, y0: ly, r: null };
+  const lasso = ui.activeSlot().mode === 'lasso';
+  drag = { type: 'area', id: e.pointerId, ptype: e.pointerType, p, x0: lx, y0: ly, r: null, poly: lasso ? [lx, ly] : null };
 }
 function moveArea(sx, sy) {
   const d = drag, pg = S.doc.pages[d.p];
   const [lx0, ly0] = localPt(sx, sy, d.p);
   const lx = Math.max(0, Math.min(pg.w, lx0)), ly = Math.max(0, Math.min(pg.h, ly0));
-  d.r = [Math.min(d.x0, lx), Math.min(d.y0, ly), Math.max(d.x0, lx), Math.max(d.y0, ly)];
   d.sx = sx; d.sy = sy;
+  if (d.poly) {
+    const n = d.poly.length;
+    if (dist(d.poly[n - 2], d.poly[n - 1], lx, ly) > pxToPage(2)) d.poly.push(lx, ly);
+    const xs = d.poly.filter((_, i) => i % 2 === 0), ys = d.poly.filter((_, i) => i % 2 === 1);
+    d.r = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    return;
+  }
+  d.r = [Math.min(d.x0, lx), Math.min(d.y0, ly), Math.max(d.x0, lx), Math.max(d.y0, ly)];
 }
 
 function startAction(e, sx, sy) {
@@ -1311,7 +1361,9 @@ function endAction() {
     else tapSelect(d.pts[0], d.pts[1]);
   }
   else if (d.type === 'area') {
-    if (d.r && (d.r[2] - d.r[0]) > pxToPage(6) && (d.r[3] - d.r[1]) > pxToPage(6)) S.area = { p: d.p, r: d.r };
+    if (d.r && (d.r[2] - d.r[0]) > pxToPage(6) && (d.r[3] - d.r[1]) > pxToPage(6) && (!d.poly || d.poly.length >= 6)) {
+      S.area = { p: d.p, r: d.r, poly: d.poly ? simplify(d.poly, pxToPage(0.7)) : null };
+    }
     ui.refresh();
   }
   invalidate('live');
@@ -1641,7 +1693,7 @@ async function restore() {
 // ---------------------------------------------------------------- Start
 export const app = {
   S, undo, redo, paste, copySelection, cutSelection, duplicateSelection, deleteSelection, restyleSelection, clearSelection,
-  copyArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
+  copyArea, duplicateArea, copyAreaAsImage, cancelArea, editSelectedText, openScaleDialog, calibrateSelected, scaleIsSet, scaleText,
   cancelMeasure: () => { S.mPending = null; invalidate('live'); }, toggleRuler, toggleGrid, rotateView, resetRotation, fitWidth,
   loadPdfBytes, closeDoc, newBlank, doExport, invalidate, saveSettings, docToScreen,
   isDragging: () => !!drag,

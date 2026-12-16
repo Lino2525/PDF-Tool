@@ -9,7 +9,7 @@
 //  Striche mit p:1 = gerader Linienzug, z:1 = geschlossen; f/fa = Füllfarbe/Deckkraft
 // w = Linienbreite in pt, c = Farbe '#rrggbb', k = 'solid'|'dash'|'dashdot'|'marker'
 
-import { mm2pt, arcPoints, distToSeg, dist, clipPolyline, round3 } from './geom.js';
+import { mm2pt, arcPoints, distToSeg, dist, clipPolyline, round3, pointInPoly } from './geom.js';
 
 const K = 0.5522847498307936;
 
@@ -396,11 +396,50 @@ export function clipItemToRect(it, R, segLen) {
   return clipPolyline(p, R[0], R[1], R[2], R[3]).map((pts) => ({ t: 's', pts, w: it.w, c: it.c, k: it.k, ...(it.p || it.z || it.t !== 's' ? { p: 1 } : {}) }));
 }
 
+function densify(p, step) {
+  const out = [];
+  for (let i = 0; i < p.length; i += 2) {
+    if (i > 0) {
+      const ax = p[i - 2], ay = p[i - 1], bx = p[i], by = p[i + 1];
+      const n = Math.ceil(dist(ax, ay, bx, by) / Math.max(step, 1e-3));
+      for (let k = 1; k < n; k++) out.push(ax + ((bx - ax) * k) / n, ay + ((by - ay) * k) / n);
+    }
+    out.push(p[i], p[i + 1]);
+  }
+  return out;
+}
+
+// Schneidet Objekt auf eine Freihand-Fläche (Polygon, flaches Array) zu.
+export function clipItemToPoly(it, poly, segLen) {
+  const xs = poly.filter((_, i) => i % 2 === 0), ys = poly.filter((_, i) => i % 2 === 1);
+  const R = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  if (it.t === 'k') {
+    return clipItemToRect(it, R, segLen).map((c) => {
+      const src = [];
+      for (let i = 0; i < poly.length; i += 2) src.push(c.sx + (poly[i] - c.x) / c.s, c.sy + (poly[i + 1] - c.y) / c.s);
+      return { ...c, polys: [...(c.polys || []), src.map(round3)] };
+    });
+  }
+  const b = bbox(it);
+  if (it.t === 'x' || it.t === 'm' || it.t === 'i') return pointInPoly((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, poly) ? [it] : [];
+  if (b[2] < R[0] || b[0] > R[2] || b[3] < R[1] || b[1] > R[3]) return [];
+  const dense = densify(toPolyline(it, segLen), segLen);
+  const parts = [];
+  let cur = [], all = true;
+  for (let i = 0; i < dense.length; i += 2) {
+    if (pointInPoly(dense[i], dense[i + 1], poly)) cur.push(dense[i], dense[i + 1]);
+    else { all = false; if (cur.length >= 4) parts.push(cur); cur = []; }
+  }
+  if (all) return [it];
+  if (cur.length >= 4) parts.push(cur);
+  return parts.map((pts) => ({ t: 's', pts: pts.map(round3), w: it.w, c: it.c, k: it.k, p: 1 }));
+}
+
 // Kompakte Serialisierung (3 Nachkommastellen)
 export function serialize(it) {
   const o = {};
   for (const [k, v] of Object.entries(it)) {
-    if (Array.isArray(v)) o[k] = v.map(round3);
+    if (Array.isArray(v)) o[k] = v.map((x) => (Array.isArray(x) ? x.map(round3) : round3(x)));
     else if (typeof v === 'number') o[k] = k === 'src' ? v : Math.round(v * 100000) / 100000;
     else o[k] = v;
   }

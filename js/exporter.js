@@ -5,7 +5,7 @@ import {
   PDFDocument, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject,
   setLineWidth, setLineCap, setLineJoin, setDashPattern, setStrokingRgbColor, moveTo, lineTo,
   appendBezierCurve, closePath, stroke, setGraphicsState, LineCapStyle, LineJoinStyle,
-  fillAndStroke, fill, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
+  fillAndStroke, fill, clip, endPath, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
 } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { inv, mul, apply, translate } from './geom.js';
 import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH, measureGeom } from './items.js';
@@ -70,7 +70,16 @@ export async function exportPdf({ bytes, pages, ann, editableJson, getImage }) {
         const name = page.node.newXObject('PdfToolClip', emb.ref);
         // Quell-Benutzerraum -> Quell-Seitenraum -> Ziel-Seitenraum
         const M = mul(mul(translate(it.x, it.y), [it.s, 0, 0, it.s, 0, 0]), mul(translate(-it.sx, -it.sy), sp.vt));
-        ops.push(pushGraphicsState(), concatTransformationMatrix(...M.map(r4)), drawObject(name), popGraphicsState());
+        ops.push(pushGraphicsState());
+        for (const poly of it.polys || []) {
+          // Freihand-Fläche als Beschneidungspfad (in Ziel-Seitenkoordinaten)
+          for (let k = 0; k < poly.length; k += 2) {
+            const X = r4(it.x + (poly[k] - it.sx) * it.s), Y = r4(it.y + (poly[k + 1] - it.sy) * it.s);
+            ops.push(k ? lineTo(X, Y) : moveTo(X, Y));
+          }
+          ops.push(closePath(), clip(), endPath());
+        }
+        ops.push(concatTransformationMatrix(...M.map(r4)), drawObject(name), popGraphicsState());
         continue;
       }
       if (it.t === 'i') {

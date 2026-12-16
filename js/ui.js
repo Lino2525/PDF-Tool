@@ -13,6 +13,7 @@ const ICON = {
   marker: '<path d="M5 21h5"/><path d="M7 17l-2 2 1.5 1.5L9 18"/><path d="M7 17l2 2 10-10-4-4L5 15z"/>',
   eraser: '<path d="M8 20h12"/><path d="M4.6 15.4 14.5 5.5a1.5 1.5 0 0 1 2.1 0l3.9 3.9a1.5 1.5 0 0 1 0 2.1L12 20H8.2z"/><path d="M9 11l6 6"/>',
   lasso: '<path d="M7 15.5C4.6 14.5 3 12.7 3 10.5 3 7 7 4 12 4s9 3 9 6.5S17 17 12 17c-1 0-2-.1-3-.4" stroke-dasharray="2.6 2.2"/><path d="M8 14.5c-1.6 1-1.8 3 0 4s2 2.5 1 3.5"/>',
+  arealasso: '<path d="M6 4.5c4-1.5 9-1 12.5 1.5s2 8-1 11-8.5 3.5-11 1S2 13 3 9s1-3.5 3-4.5z" stroke-dasharray="3 2.4"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/>',
   area: '<rect x="3.5" y="3.5" width="17" height="17" rx="1.5" stroke-dasharray="3 2.4"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
   ruler: '<path d="M3.5 16.5 16.5 3.5l4 4-13 13z"/><path d="M7.5 12.5l2 2M10 10l1.5 1.5M12.5 7.5l2 2M15 5l1.5 1.5"/>',
   grid: '<rect x="3.5" y="3.5" width="17" height="17" rx="1"/><path d="M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17"/>',
@@ -55,6 +56,7 @@ function defaultSlots() {
     { id: newId(), type: 'eraser', mode: 'part', size: 12 },
     { id: newId(), type: 'lasso' },
     { id: newId(), type: 'area' },
+    { id: newId(), type: 'area', mode: 'lasso' },
     { id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) },
     { id: newId(), type: 'measure', c: '#1f5fd6', w: mm2pt(0.25), fs: fsFromH(2.5) },
     { id: newId(), type: 'stamp', sid: 'entwurf', wmm: 60 },
@@ -71,6 +73,12 @@ export function initUI(app) {
   if (!lsGet('mig2', false)) {
     if (!slots.some((s) => s.type === 'text')) slots.push({ id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) });
     lsSet('mig2', true);
+    lsSet('slots', slots);
+  }
+  if (!lsGet('mig4', false)) {
+    const i = slots.findIndex((s) => s.type === 'area');
+    if (!slots.some((s) => s.type === 'area' && s.mode === 'lasso')) slots.splice(i >= 0 ? i + 1 : slots.length, 0, { id: newId(), type: 'area', mode: 'lasso' });
+    lsSet('mig4', true);
     lsSet('slots', slots);
   }
   if (!lsGet('mig3', false)) {
@@ -140,7 +148,8 @@ export function initUI(app) {
       const st = getStamp(s.sid);
       return st && st.img ? `<img class="stth" src="${st.img.src}" alt=""><span class="wl">${Math.round(s.wmm || 60)} mm</span>` : svg('stamp', 'class="ic"');
     }
-    return svg(s.type === 'area' ? 'area' : s.type, 'class="ic"');
+    if (s.type === 'area') return svg(s.mode === 'lasso' ? 'arealasso' : 'area', 'class="ic"');
+    return svg(s.type, 'class="ic"');
   }
 
   function renderSlots() {
@@ -149,7 +158,7 @@ export function initUI(app) {
     for (const s of slots) {
       const b = document.createElement('button');
       b.className = 'slot' + (s.id === activeId ? ' active' : '') + (s.c === '#ffffff' ? ' light' : '');
-      b.title = s.type === 'pen' ? `${KIND_LABEL[s.k]} ${fmtMm(pt2mm(s.w))} mm` : TYPE_LABEL[s.type];
+      b.title = s.type === 'area' && s.mode === 'lasso' ? 'Bereich (Freihand)' : s.type === 'pen' ? `${KIND_LABEL[s.k]} ${fmtMm(pt2mm(s.w))} mm` : TYPE_LABEL[s.type];
       b.innerHTML = slotIcon(s);
       b.onclick = () => {
         if (activeId === s.id) { openSlotEditor(s, b); return; }
@@ -288,6 +297,10 @@ export function initUI(app) {
         <div class="row"><input id="stW" type="range" min="10" max="250" value="${Math.round(s.wmm || 60)}"><span id="stWv" class="val">${Math.round(s.wmm || 60)} mm</span></div>
         <div class="hint">Auf die Seite tippen = Stempel setzen. Gesetzten Stempel antippen = auswählen, dann verschieben oder am blauen Punkt größer/kleiner ziehen. Tipp: PNG mit transparentem Hintergrund verwenden.</div>`;
     }
+    if (s.type === 'area') {
+      html += `<div class="row seg"><button data-am="rect" class="${s.mode !== 'lasso' ? 'on' : ''}">Rechteck</button><button data-am="lasso" class="${s.mode === 'lasso' ? 'on' : ''}">Freihand (Lasso)</button></div>
+        <div class="hint">Fläche auswählen → „Duplizieren“ (direkt daneben, zum Verschieben) oder „Kopieren“ und später „Einfügen“. PDF-Inhalt und Zeichnungen werden mitgenommen und bleiben Vektor.</div>`;
+    }
     if (s.type === 'eraser') {
       html += `<div class="row seg"><button data-m="part" class="${s.mode !== 'stroke' ? 'on' : ''}">Teilweise</button><button data-m="stroke" class="${s.mode === 'stroke' ? 'on' : ''}">Ganzer Strich</button></div>
         <div class="row"><span class="lbl">Größe</span><input id="eSize" type="range" min="3" max="60" value="${s.size || 12}"><span id="eSizeV" class="lbl">${s.size || 12}</span></div>`;
@@ -329,6 +342,7 @@ export function initUI(app) {
     const pFa = el.querySelector('#pFa');
     if (pFa) pFa.oninput = () => { s.fa = +pFa.value / 100; el.querySelector('#pFav').textContent = pFa.value + ' %'; saveSlots(); renderSlotsSoon(); };
     el.querySelectorAll('[data-th]').forEach((b) => (b.onclick = () => { s.fs = fsFromH(+b.dataset.th); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
+    el.querySelectorAll('[data-am]').forEach((b) => (b.onclick = () => { s.mode = b.dataset.am; saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
     const sb = el.querySelector('[data-scale]');
     if (sb) sb.onclick = () => { closePopovers(); app.openScaleDialog(); };
     el.querySelectorAll('[data-mw]').forEach((b) => (b.onclick = () => { s.w = mm2pt(+b.dataset.mw); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
@@ -486,10 +500,11 @@ export function initUI(app) {
     fa.oninput = () => { lastFa = +fa.value / 100; el.querySelector('#sFav').textContent = fa.value + ' %'; };
     fa.onchange = () => { if (cur) apply(); };
   }
-  areabar.innerHTML = `<button data-a="copy">Kopieren</button><button data-a="img">Als Bild kopieren</button><button data-a="cancel">Abbrechen</button>`;
+  areabar.innerHTML = `<button data-a="dup" class="accent">Duplizieren</button><button data-a="copy">Kopieren</button><button data-a="img">Als Bild kopieren</button><button data-a="cancel">Abbrechen</button>`;
   areabar.querySelectorAll('[data-a]').forEach((b) => (b.onclick = () => {
     const a = b.dataset.a;
     if (a === 'copy') app.copyArea();
+    if (a === 'dup') app.duplicateArea();
     if (a === 'img') app.copyAreaAsImage();
     if (a === 'cancel') app.cancelArea();
   }));
