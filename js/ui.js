@@ -19,13 +19,19 @@ const ICON = {
   menu: '<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>',
   paste: '<rect x="5.5" y="4.5" width="13" height="16.5" rx="2"/><path d="M9 4.5V3h6v1.5"/><path d="M9 11h6M9 15h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  text: '<path d="M5 6V4.5h14V6"/><path d="M12 4.5v15"/><path d="M9 19.5h6"/>',
+  fill: '<path d="M4 11l7-7 7 7-7 7z"/><path d="M4 11h14"/><path d="M20 15s1.5 2 1.5 3a1.5 1.5 0 0 1-3 0c0-1 1.5-3 1.5-3z"/>',
 };
 const svg = (name, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" ${extra}>${ICON[name]}</svg>`;
 
 const COLORS = ['#000000', '#5f6368', '#1f5fd6', '#0b8043', '#d32f2f', '#e8710a', '#8e24aa', '#00838f', '#ffd400', '#7cb342', '#f06292', '#ffffff'];
 const ISO = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 const KIND_LABEL = { solid: 'Linie', dash: 'Strich', dashdot: 'Strichpunkt', marker: 'Marker' };
-const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren' };
+const TYPE_LABEL = { pen: 'Stift', eraser: 'Radierer', lasso: 'Lasso', area: 'Bereich kopieren', text: 'Text' };
+const TEXT_H = [2.5, 3.5, 5, 7, 10]; // ISO 3098 Schrifthöhen (mm)
+const CAP = 0.718; // Versalhöhe Helvetica
+const fsFromH = (h) => mm2pt(h) / CAP;
+const hFromFs = (fs) => pt2mm(fs * CAP);
 
 const W_MIN = 0.02, W_MAX = 5; // mm
 const sliderToMm = (v) => W_MIN * Math.pow(W_MAX / W_MIN, v / 1000);
@@ -46,6 +52,7 @@ function defaultSlots() {
     { id: newId(), type: 'eraser', mode: 'part', size: 12 },
     { id: newId(), type: 'lasso' },
     { id: newId(), type: 'area' },
+    { id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) },
   ];
 }
 
@@ -55,6 +62,12 @@ export function initUI(app) {
   let activeId = lsGet('activeSlot', slots[0].id);
   let lastPenId = lsGet('lastPen', slots.find((s) => s.type === 'pen')?.id);
   if (!slots.find((s) => s.id === activeId)) activeId = slots[0].id;
+  // Update: Text-Werkzeug für bestehende Leisten ergänzen
+  if (!lsGet('mig2', false)) {
+    if (!slots.some((s) => s.type === 'text')) slots.push({ id: newId(), type: 'text', c: '#000000', fs: fsFromH(3.5) });
+    lsSet('mig2', true);
+    lsSet('slots', slots);
+  }
 
   const saveSlots = () => { lsSet('slots', slots); lsSet('activeSlot', activeId); lsSet('lastPen', lastPenId); };
   const activeSlot = () => slots.find((s) => s.id === activeId) || slots[0];
@@ -99,8 +112,14 @@ export function initUI(app) {
       const dash = s.k === 'dash' ? 'stroke-dasharray="5 2"' : s.k === 'dashdot' ? 'stroke-dasharray="7 2 1 2"' : '';
       const sw = Math.max(1.2, Math.min(5, pt2mm(s.w) * 3.2 + 1));
       const op = s.k === 'marker' ? 'stroke-opacity="0.55"' : '';
-      return `${svg(s.k === 'marker' ? 'marker' : 'pen', 'class="ic"')}
-        <svg class="sw" viewBox="0 0 30 8"><line x1="2" y1="4" x2="28" y2="4" stroke="${s.c}" stroke-width="${s.k === 'marker' ? 5 : sw}" stroke-linecap="round" ${dash} ${op}/></svg>`;
+      const fillDot = s.fill ? `<span class="fd" style="background:${s.fill};opacity:${Math.max(0.35, s.fa == null ? 1 : s.fa)}"></span>` : '';
+      return `${svg(s.k === 'marker' ? 'marker' : 'pen', 'class="ic"')}${fillDot}
+        <svg class="sw" viewBox="0 0 30 8"><line x1="2" y1="4" x2="28" y2="4" stroke="${s.c}" stroke-width="${s.k === 'marker' ? 5 : sw}" stroke-linecap="round" ${dash} ${op}/></svg>
+        <span class="wl">${fmtMm(pt2mm(s.w))}</span>`;
+    }
+    if (s.type === 'text') {
+      return `${svg('text', 'class="ic"')}<svg class="sw" viewBox="0 0 30 8"><line x1="6" y1="4" x2="24" y2="4" stroke="${s.c}" stroke-width="3" stroke-linecap="round"/></svg>
+        <span class="wl">${fmtMm(hFromFs(s.fs || fsFromH(3.5)))}</span>`;
     }
     return svg(s.type === 'area' ? 'area' : s.type, 'class="ic"');
   }
@@ -149,6 +168,10 @@ export function initUI(app) {
   const renderSlotsSoon = () => { clearTimeout(rsTimer); rsTimer = setTimeout(renderSlots, 120); };
   wLabel.onclick = () => openWidthEditor(wLabel);
 
+  function syncWidthUI() {
+    const p = penSlot();
+    if (p) { slider.value = mmToSlider(Math.max(W_MIN, Math.min(W_MAX, pt2mm(p.w)))); wLabel.textContent = fmtMm(pt2mm(p.w)); }
+  }
   function setPenWidthMm(mm) {
     const p = penSlot();
     if (!p) return;
@@ -194,16 +217,35 @@ export function initUI(app) {
   function closePopovers() { pop.classList.add('hidden'); pop.innerHTML = ''; }
   document.addEventListener('pointerdown', (e) => {
     if (pop.classList.contains('hidden')) return;
-    if (pop.contains(e.target) || e.target.closest('#topbar')) return;
+    if (pop.contains(e.target) || e.target.closest('#topbar') || e.target.closest('#selbar') || e.target.closest('#stage')) return;
     closePopovers();
   }, true);
 
   function openSlotEditor(s, anchor) {
     let html = `<div class="pt">${TYPE_LABEL[s.type]}</div>`;
     if (s.type === 'pen') {
+      const mm = pt2mm(s.w);
       html += `<div class="row seg">${Object.entries(KIND_LABEL).map(([k, l]) => `<button data-k="${k}" class="${s.k === k ? 'on' : ''}">${l}</button>`).join('')}</div>
         <div class="row colors">${COLORS.map((c) => `<button class="col${s.c === c ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}
-          <label class="col custom" title="Eigene Farbe"><input type="color" value="${s.c}"></label></div>`;
+          <label class="col custom" title="Eigene Farbe"><input type="color" value="${s.c}"></label></div>
+        <div class="pt small">Strichstärke</div>
+        <div class="row"><input id="pW" type="range" min="0" max="1000" step="1" value="${mmToSlider(Math.max(W_MIN, Math.min(W_MAX, mm)))}">
+          <button class="step" data-wd="-1">−</button><span id="pWv" class="val">${fmtMm(mm)} mm</span><button class="step" data-wd="1">+</button></div>
+        <div class="row chips">${ISO.map((v) => `<button class="chip${Math.abs(mm - v) < 0.001 ? ' on' : ''}" data-iso="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
+        <div class="pt small">Füllung geschlossener Formen (Kreis, Rechteck, Vieleck)</div>
+        <div class="row colors">
+          <button class="col none${!s.fill ? ' on' : ''}" data-fill="" title="Keine Füllung"></button>
+          ${COLORS.map((c) => `<button class="col${s.fill === c ? ' on' : ''}" data-fill="${c}" style="background:${c}"></button>`).join('')}
+        </div>
+        <div class="row${s.fill ? '' : ' dim'}"><span class="lbl">Deckkraft</span><input id="pFa" type="range" min="5" max="100" value="${Math.round((s.fa == null ? 1 : s.fa) * 100)}"><span id="pFav" class="lbl">${Math.round((s.fa == null ? 1 : s.fa) * 100)} %</span></div>`;
+    }
+    if (s.type === 'text') {
+      const h = hFromFs(s.fs || fsFromH(3.5));
+      html += `<div class="row colors">${COLORS.map((c) => `<button class="col${s.c === c ? ' on' : ''}" data-c="${c}" style="background:${c}"></button>`).join('')}
+          <label class="col custom" title="Eigene Farbe"><input type="color" value="${s.c || '#000000'}"></label></div>
+        <div class="pt small">Schrifthöhe (mm)</div>
+        <div class="row chips">${TEXT_H.map((v) => `<button class="chip${Math.abs(h - v) < 0.01 ? ' on' : ''}" data-th="${v}">${String(v).replace('.', ',')}</button>`).join('')}</div>
+        <div class="hint">Mit dem Text-Werkzeug auf die Seite tippen, um Text zu setzen. Auf vorhandenen Text tippen, um ihn zu ändern.</div>`;
     }
     if (s.type === 'eraser') {
       html += `<div class="row seg"><button data-m="part" class="${s.mode !== 'stroke' ? 'on' : ''}">Teilweise</button><button data-m="stroke" class="${s.mode === 'stroke' ? 'on' : ''}">Ganzer Strich</button></div>
@@ -222,6 +264,30 @@ export function initUI(app) {
     const ci = el.querySelector('input[type=color]');
     if (ci) ci.oninput = () => { s.c = ci.value; saveSlots(); renderSlotsSoon(); };
     el.querySelectorAll('[data-m]').forEach((b) => (b.onclick = () => { s.mode = b.dataset.m; saveSlots(); openSlotEditor(s, anchorFor(s)); }));
+    const pW = el.querySelector('#pW');
+    const setW = (mm) => {
+      s.w = mm2pt(Math.max(0.005, Math.min(20, mm)));
+      el.querySelector('#pWv').textContent = `${fmtMm(pt2mm(s.w))} mm`;
+      pW.value = mmToSlider(Math.max(W_MIN, Math.min(W_MAX, pt2mm(s.w))));
+      el.querySelectorAll('[data-iso]').forEach((c) => c.classList.toggle('on', Math.abs(pt2mm(s.w) - +c.dataset.iso) < 0.001));
+      saveSlots(); syncWidthUI(); renderSlotsSoon();
+    };
+    if (pW) {
+      pW.oninput = () => setW(sliderToMm(+pW.value));
+      el.querySelectorAll('[data-wd]').forEach((b) => (b.onclick = () => {
+        const mm = pt2mm(s.w), step = mm < 0.1 ? 0.005 : mm < 1 ? 0.01 : 0.1;
+        setW(Math.round((mm + step * +b.dataset.wd) * 1000) / 1000);
+      }));
+      el.querySelectorAll('[data-iso]').forEach((b) => (b.onclick = () => setW(+b.dataset.iso)));
+    }
+    el.querySelectorAll('[data-fill]').forEach((b) => (b.onclick = () => {
+      s.fill = b.dataset.fill || null;
+      if (s.fill && s.fa == null) s.fa = 1;
+      saveSlots(); refresh(); openSlotEditor(s, anchorFor(s));
+    }));
+    const pFa = el.querySelector('#pFa');
+    if (pFa) pFa.oninput = () => { s.fa = +pFa.value / 100; el.querySelector('#pFav').textContent = pFa.value + ' %'; saveSlots(); renderSlotsSoon(); };
+    el.querySelectorAll('[data-th]').forEach((b) => (b.onclick = () => { s.fs = fsFromH(+b.dataset.th); saveSlots(); refresh(); openSlotEditor(s, anchorFor(s)); }));
     const es = el.querySelector('#eSize');
     if (es) es.oninput = () => { s.size = +es.value; el.querySelector('#eSizeV').textContent = es.value; saveSlots(); };
     el.querySelectorAll('[data-a]').forEach((b) => (b.onclick = () => {
@@ -245,12 +311,13 @@ export function initUI(app) {
 
   function openAddMenu(anchor) {
     const el = openPopover(anchor, `<div class="pt">Werkzeug hinzufügen</div>
-      <div class="list">${['pen', 'eraser', 'lasso', 'area'].map((t) => `<button data-t="${t}">${svg(t === 'area' ? 'area' : t)}<span>${TYPE_LABEL[t]}</span></button>`).join('')}</div>`);
+      <div class="list">${['pen', 'eraser', 'lasso', 'area', 'text'].map((t) => `<button data-t="${t}">${svg(t === 'area' ? 'area' : t)}<span>${TYPE_LABEL[t]}</span></button>`).join('')}</div>`);
     el.querySelectorAll('[data-t]').forEach((b) => (b.onclick = () => {
       const t = b.dataset.t;
       const p = penSlot();
       const s = t === 'pen' ? { id: newId(), type: 'pen', k: 'solid', c: p ? p.c : '#000000', w: p ? p.w : mm2pt(0.35) }
-        : t === 'eraser' ? { id: newId(), type: 'eraser', mode: 'part', size: 12 } : { id: newId(), type: t };
+        : t === 'eraser' ? { id: newId(), type: 'eraser', mode: 'part', size: 12 }
+          : t === 'text' ? { id: newId(), type: 'text', c: p ? p.c : '#000000', fs: fsFromH(3.5) } : { id: newId(), type: t };
       slots.push(s);
       activeId = s.id;
       if (t === 'pen') lastPenId = s.id;
@@ -321,7 +388,8 @@ export function initUI(app) {
   const selbar = $('selbar'), areabar = $('areabar');
   selbar.innerHTML = `<button data-a="copy">Kopieren</button><button data-a="cut">Ausschneiden</button><button data-a="dup">Duplizieren</button>
     <button data-a="color" title="Farbe des aktuellen Stifts übernehmen"><span class="dot"></span>Farbe</button>
-    <button data-a="width" title="Stärke des aktuellen Stifts übernehmen">Stärke</button><button data-a="del" class="danger">Löschen</button>`;
+    <button data-a="width" title="Stärke des aktuellen Stifts übernehmen">Stärke</button>
+    <button data-a="fill" title="Geschlossene Formen füllen">Füllung</button><button data-a="del" class="danger">Löschen</button>`;
   selbar.querySelectorAll('[data-a]').forEach((b) => (b.onclick = () => {
     const a = b.dataset.a, p = penSlot();
     if (a === 'copy') app.copySelection();
@@ -330,7 +398,27 @@ export function initUI(app) {
     if (a === 'del') app.deleteSelection();
     if (a === 'color' && p) app.restyleSelection({ c: p.c });
     if (a === 'width' && p) app.restyleSelection({ w: p.w });
+    if (a === 'fill') openFillPopover(b);
   }));
+  let lastFa = 1;
+  function openFillPopover(anchor) {
+    const el = openPopover(anchor, `<div class="pt">Füllung</div>
+      <div class="row colors">
+        <button class="col none" data-fill="" title="Keine Füllung"></button>
+        ${COLORS.map((c) => `<button class="col" data-fill="${c}" style="background:${c}"></button>`).join('')}
+        <label class="col custom" title="Eigene Farbe"><input type="color" value="#1f5fd6"></label>
+      </div>
+      <div class="row"><span class="lbl">Deckkraft</span><input id="sFa" type="range" min="5" max="100" value="${Math.round(lastFa * 100)}"><span id="sFav" class="lbl">${Math.round(lastFa * 100)} %</span></div>
+      <div class="hint">Gilt für Kreise, Rechtecke und andere geschlossene Formen in der Auswahl.</div>`);
+    let cur = null;
+    const fa = el.querySelector('#sFa');
+    const apply = () => app.restyleSelection(cur ? { f: cur, fa: lastFa } : { f: null });
+    el.querySelectorAll('[data-fill]').forEach((b) => (b.onclick = () => { cur = b.dataset.fill || null; apply(); }));
+    const ci = el.querySelector('input[type=color]');
+    ci.onchange = () => { cur = ci.value; apply(); };
+    fa.oninput = () => { lastFa = +fa.value / 100; el.querySelector('#sFav').textContent = fa.value + ' %'; };
+    fa.onchange = () => { if (cur) apply(); };
+  }
   areabar.innerHTML = `<button data-a="copy">Kopieren</button><button data-a="img">Als Bild kopieren</button><button data-a="cancel">Abbrechen</button>`;
   areabar.querySelectorAll('[data-a]').forEach((b) => (b.onclick = () => {
     const a = b.dataset.a;
@@ -435,6 +523,62 @@ export function initUI(app) {
     if (msg) b.querySelector('span').textContent = msg;
   }
 
+  // ------------------------------------------------------------ Text-Dialog
+  function textDialog(o) {
+    return new Promise((resolve) => {
+      let fs = o.fs, r = o.r || 0, c = o.c;
+      const ROT = [[0, '0°'], [270, '90°'], [180, '180°'], [90, '270°']];
+      dlg.innerHTML = `<div class="box text">
+        <p><b>${o.edit ? 'Text bearbeiten' : 'Text einfügen'}</b></p>
+        <textarea rows="3" placeholder="Text eingeben (mit Pencil auch per Handschrift)">${esc(o.text)}</textarea>
+        <div class="trow"><span>Höhe</span>${TEXT_H.map((v) => `<button class="chip" data-h="${v}">${String(v).replace('.', ',')}</button>`).join('')}
+          <input class="num" type="number" inputmode="decimal" step="0.1" min="0.5" max="100" value="${hFromFs(fs).toFixed(1)}"><span>mm</span></div>
+        <div class="trow"><span>Drehung</span>${ROT.map(([v, l]) => `<button class="chip" data-r="${v}">${l}</button>`).join('')}</div>
+        <div class="trow cols">${COLORS.slice(0, 9).map((cc) => `<button class="cdot" data-c="${cc}" style="background:${cc}"></button>`).join('')}</div>
+        <div class="btns">
+          ${o.edit ? '<button data-a="del" class="dangerb">Löschen</button>' : ''}
+          <button data-a="cancel">Abbrechen</button><button data-a="ok" class="primary">OK</button>
+        </div></div>`;
+      dlg.classList.remove('hidden');
+      const ta = dlg.querySelector('textarea'), num = dlg.querySelector('.num');
+      const mark = () => {
+        dlg.querySelectorAll('[data-h]').forEach((b) => b.classList.toggle('on', Math.abs(hFromFs(fs) - +b.dataset.h) < 0.01));
+        dlg.querySelectorAll('[data-r]').forEach((b) => b.classList.toggle('on', +b.dataset.r === r));
+        dlg.querySelectorAll('[data-c]').forEach((b) => b.classList.toggle('on', b.dataset.c === c));
+      };
+      mark();
+      dlg.querySelectorAll('[data-h]').forEach((b) => (b.onclick = () => { fs = fsFromH(+b.dataset.h); num.value = (+b.dataset.h).toFixed(1); mark(); }));
+      num.onchange = () => { const v = parseFloat(String(num.value).replace(',', '.')); if (v > 0) { fs = fsFromH(v); mark(); } };
+      dlg.querySelectorAll('[data-r]').forEach((b) => (b.onclick = () => { r = +b.dataset.r; mark(); }));
+      dlg.querySelectorAll('[data-c]').forEach((b) => (b.onclick = () => { c = b.dataset.c; mark(); }));
+      const done = (val) => { dlg.classList.add('hidden'); resolve(val); };
+      dlg.querySelector('[data-a=cancel]').onclick = () => done(null);
+      dlg.querySelector('[data-a=ok]').onclick = () => done({ text: ta.value.replace(/\r/g, ''), fs, r, c });
+      const del = dlg.querySelector('[data-a=del]');
+      if (del) del.onclick = () => done({ del: true, text: '', fs, r, c });
+      setTimeout(() => ta.focus(), 60);
+    });
+  }
+  function rememberText(res) {
+    const t = activeSlot();
+    if (t.type === 'text' && res && !res.del) { t.fs = res.fs; t.c = res.c; saveSlots(); renderSlotsSoon(); }
+  }
+
+  // ------------------------------------------------------------ Apple Pencil: Antippen von Knöpfen zuverlässig machen
+  let synth = null;
+  document.addEventListener('pointerup', (e) => {
+    if (e.pointerType !== 'pen') return;
+    const b = e.target.closest && e.target.closest('button, a.btn');
+    if (!b || b.disabled || b.closest('#stage') && !b.closest('.card')) return;
+    synth = { b, t: performance.now() };
+    b.click();
+  }, true);
+  document.addEventListener('click', (e) => {
+    if (synth && e.isTrusted && performance.now() - synth.t < 700 && synth.b.contains(e.target)) {
+      e.stopPropagation(); e.preventDefault(); synth = null;
+    }
+  }, true);
+
   // ------------------------------------------------------------ Aktualisieren
   function refresh() {
     renderSlots();
@@ -452,5 +596,5 @@ export function initUI(app) {
     app.invalidate('live');
   }
 
-  return { activeSlot, refresh, toast, busy, confirm, alert, prompt, offerFile, closePopovers, positionBars };
+  return { activeSlot, refresh, toast, busy, confirm, alert, prompt, offerFile, closePopovers, positionBars, textDialog, rememberText, popOpen: () => !pop.classList.contains('hidden') };
 }

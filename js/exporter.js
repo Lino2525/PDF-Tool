@@ -5,9 +5,10 @@ import {
   PDFDocument, pushGraphicsState, popGraphicsState, concatTransformationMatrix, drawObject,
   setLineWidth, setLineCap, setLineJoin, setDashPattern, setStrokingRgbColor, moveTo, lineTo,
   appendBezierCurve, closePath, stroke, setGraphicsState, LineCapStyle, LineJoinStyle,
+  fillAndStroke, setFillingRgbColor, beginText, endText, setFontAndSize, setTextMatrix, showText, StandardFonts,
 } from '../vendor/pdf-lib/pdf-lib.esm.min.js';
 import { inv, mul, apply, translate } from './geom.js';
-import { itemCommands, dashFor, MARKER_ALPHA } from './items.js';
+import { itemCommands, dashFor, MARKER_ALPHA, canFill, textLines, TEXT_ASCENT, TEXT_LH } from './items.js';
 
 export const ATTACH_ORIGINAL = 'pdftool-original.pdf';
 export const ATTACH_DATA = 'pdftool-data.json';
@@ -25,6 +26,14 @@ export async function exportPdf({ bytes, pages, ann, editableJson }) {
   const needsClips = ann.some((list) => list && list.some((it) => it.t === 'k'));
   const src = needsClips ? await PDFDocument.load(bytes, { updateMetadata: false, ignoreEncryption: true }) : null;
   const opages = out.getPages();
+  const hasText = ann.some((list) => list && list.some((it) => it.t === 'x'));
+  const font = hasText ? await out.embedFont(StandardFonts.Helvetica) : null;
+  const encCache = new Map();
+  const encodable = (ch) => {
+    if (!encCache.has(ch)) { try { font.encodeText(ch); encCache.set(ch, true); } catch { encCache.set(ch, false); } }
+    return encCache.get(ch);
+  };
+  const safe = (str) => [...str].map((ch) => (encodable(ch) ? ch : '?')).join('');
 
   for (let i = 0; i < opages.length; i++) {
     const items = ann[i];
@@ -37,7 +46,13 @@ export async function exportPdf({ bytes, pages, ann, editableJson }) {
     const end = out.context.register(page.createContentStream(popGraphicsState()));
     page.node.wrapContentStreams(start, end);
 
-    let gsName = null;
+    const gsCache = new Map();
+    const gs = (CA, ca) => {
+      const key = `${CA}|${ca}`;
+      if (!gsCache.has(key)) gsCache.set(key, page.node.newExtGState('PdfToolGS', out.context.obj({ Type: 'ExtGState', CA, ca })));
+      return gsCache.get(key);
+    };
+    let fontName = null;
     const ops = [pushGraphicsState(), concatTransformationMatrix(...inv(pages[i].vt).map(r4))];
 
     for (const it of items) {
@@ -57,18 +72,32 @@ export async function exportPdf({ bytes, pages, ann, editableJson }) {
         ops.push(pushGraphicsState(), concatTransformationMatrix(...M.map(r4)), drawObject(name), popGraphicsState());
         continue;
       }
-      ops.push(pushGraphicsState());
-      if (it.k === 'marker') {
-        if (!gsName) {
-          gsName = page.node.newExtGState('PdfToolGS', out.context.obj({ Type: 'ExtGState', CA: MARKER_ALPHA, ca: MARKER_ALPHA }));
-        }
-        ops.push(setGraphicsState(gsName));
+      if (it.t === 'x') {
+        if (!fontName) fontName = page.node.newFontDictionary('PdfToolF', font.ref);
+        const a = ((it.r || 0) * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
+        ops.push(pushGraphicsState(),
+          concatTransformationMatrix(r4(c), r4(sn), r4(-sn), r4(c), r4(it.x), r4(it.y)),
+          concatTransformationMatrix(1, 0, 0, -1, 0, 0),
+          setFillingRgbColor(...hexToRgb(it.c)),
+          beginText(), setFontAndSize(fontName, r4(it.fs)));
+        textLines(it).forEach((line, i) => {
+          ops.push(setTextMatrix(1, 0, 0, 1, 0, r4(-(it.fs * TEXT_ASCENT + i * it.fs * TEXT_LH))));
+          if (line) ops.push(showText(font.encodeText(safe(line))));
+        });
+        ops.push(endText(), popGraphicsState());
+        continue;
       }
+      const filled = it.f && canFill(it);
+      const fa = it.fa == null ? 1 : it.fa;
+      const CA = it.k === 'marker' ? MARKER_ALPHA : 1;
+      ops.push(pushGraphicsState());
+      if (CA < 1 || (filled && fa < 1)) ops.push(setGraphicsState(gs(CA, filled ? fa : CA)));
+      if (filled) ops.push(setFillingRgbColor(...hexToRgb(it.f)));
       ops.push(
         setStrokingRgbColor(...hexToRgb(it.c)),
         setLineWidth(r4(it.w)),
         setLineCap(LineCapStyle.Round),
-        setLineJoin(LineJoinStyle.Round),
+        setLineJoin(it.p || it.z ? LineJoinStyle.Miter : LineJoinStyle.Round),
       );
       const dash = dashFor(it.k, it.w);
       if (dash) ops.push(setDashPattern(dash.map(r4), 0));
@@ -78,7 +107,7 @@ export async function exportPdf({ bytes, pages, ann, editableJson }) {
         else if (c[0] === 'C') ops.push(appendBezierCurve(...c.slice(1).map(r4)));
         else if (c[0] === 'Z') ops.push(closePath());
       }
-      ops.push(stroke(), popGraphicsState());
+      ops.push(filled ? fillAndStroke() : stroke(), popGraphicsState());
     }
     ops.push(popGraphicsState());
     page.pushOperators(...ops);

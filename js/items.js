@@ -3,6 +3,8 @@
 //  Kreis  : {t:'c', cx, cy, r, w, c, k}
 //  Bogen  : {t:'a', cx, cy, r, a0, da, w, c, k}
 //  Ausschnitt aus PDF: {t:'k', src, sx, sy, sw, sh, x, y, s}
+//  Text   : {t:'x', x, y, fs, c, r (Grad), text}
+//  Striche mit p:1 = gerader Linienzug, z:1 = geschlossen; f/fa = Füllfarbe/Deckkraft
 // w = Linienbreite in pt, c = Farbe '#rrggbb', k = 'solid'|'dash'|'dashdot'|'marker'
 
 import { mm2pt, arcPoints, distToSeg, dist, clipPolyline, round3 } from './geom.js';
@@ -45,6 +47,12 @@ export function itemCommands(it) {
     if (n === 1) { out.push(['M', p[0], p[1]], ['L', p[0] + 0.001, p[1]]); return out; }
     out.push(['M', p[0], p[1]]);
     if (n === 2) { out.push(['L', p[2], p[3]]); return out; }
+    if (it.p || it.z) {
+      const m = it.z && p[0] === p[p.length - 2] && p[1] === p[p.length - 1] ? n - 1 : n;
+      for (let i = 1; i < m; i++) out.push(['L', p[i * 2], p[i * 2 + 1]]);
+      if (it.z) out.push(['Z']);
+      return out;
+    }
     let cx = p[0], cy = p[1];
     for (let i = 1; i < n - 1; i++) {
       const qx = p[i * 2], qy = p[i * 2 + 1];
@@ -78,12 +86,49 @@ export function path2d(it) {
   return p;
 }
 
+export const canFill = (it) => it.t === 'c' || (it.t === 's' && !!it.z);
+export const FONT = 'Helvetica, Arial, sans-serif';
+export const TEXT_ASCENT = 0.77, TEXT_LH = 1.2;
+let mctx = null;
+export function textWidth(str, fs) {
+  if (!mctx) { mctx = document.createElement('canvas').getContext('2d'); mctx.font = `100px ${FONT}`; }
+  return (mctx.measureText(str).width / 100) * fs;
+}
+export function textLines(it) { return String(it.text || '').split('\n'); }
+export function textBoxLocal(it) {
+  const lines = textLines(it);
+  return [Math.max(1, ...lines.map((l) => textWidth(l, it.fs))), lines.length * it.fs * TEXT_LH];
+}
+function textCorners(it) {
+  const [w, h] = textBoxLocal(it);
+  const a = ((it.r || 0) * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
+  return [[0, 0], [w, 0], [w, h], [0, h]].map(([x, y]) => [it.x + x * c - y * s, it.y + x * s + y * c]);
+}
+export function drawText(ctx, it, colorOverride) {
+  ctx.save();
+  ctx.translate(it.x, it.y);
+  if (it.r) ctx.rotate((it.r * Math.PI) / 180);
+  ctx.font = `${it.fs}px ${FONT}`;
+  ctx.fillStyle = colorOverride || it.c;
+  ctx.textBaseline = 'alphabetic';
+  textLines(it).forEach((l, i) => ctx.fillText(l, 0, it.fs * TEXT_ASCENT + i * it.fs * TEXT_LH));
+  ctx.restore();
+}
+
 // Zeichnet ein Objekt auf einen Canvas-Kontext, dessen Transformation bereits Seitenkoordinaten abbildet.
 // minW = minimale Linienbreite in Seiteneinheiten (damit Haarlinien sichtbar bleiben)
 export function strokeItem(ctx, it, minW, colorOverride) {
+  if (it.t === 'x') return drawText(ctx, it, colorOverride);
   ctx.save();
+  if (it.f && canFill(it)) {
+    ctx.globalAlpha = it.fa == null ? 1 : it.fa;
+    ctx.fillStyle = it.f;
+    ctx.fill(path2d(it));
+    ctx.globalAlpha = 1;
+  }
   ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
+  ctx.lineJoin = it.p || it.z ? 'miter' : 'round';
+  ctx.miterLimit = 10;
   ctx.strokeStyle = colorOverride || it.c;
   ctx.lineWidth = Math.max(it.w, minW);
   if (it.k === 'marker') ctx.globalAlpha = MARKER_ALPHA;
@@ -112,6 +157,11 @@ export function bbox(it) {
     return [it.cx - h, it.cy - h, it.cx + h, it.cy + h];
   }
   if (it.t === 'k') return [it.x, it.y, it.x + it.sw * it.s, it.y + it.sh * it.s];
+  if (it.t === 'x') {
+    const c = textCorners(it);
+    const xs = c.map((p) => p[0]), ys = c.map((p) => p[1]);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  }
   return [0, 0, 0, 0];
 }
 
@@ -120,22 +170,39 @@ export function samplePoints(it) {
   if (it.t === 'c') return arcPoints(it.cx, it.cy, it.r, 0, Math.PI * 2, it.r / 6);
   if (it.t === 'a') return arcPoints(it.cx, it.cy, it.r, it.a0, it.da, it.r / 6);
   if (it.t === 'k') { const b = bbox(it); return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; }
+  if (it.t === 'x') { const c = textCorners(it); const b = bbox(it); return [...c.flat(), (b[0] + b[2]) / 2, (b[1] + b[3]) / 2]; }
   return [];
 }
 
 export function toPolyline(it, segLen) {
-  if (it.t === 's') return it.pts;
+  if (it.t === 's') {
+    const p = it.pts;
+    if (it.z && (p[0] !== p[p.length - 2] || p[1] !== p[p.length - 1])) return [...p, p[0], p[1]];
+    return p;
+  }
   if (it.t === 'c') return arcPoints(it.cx, it.cy, it.r, 0, Math.PI * 2, segLen);
   if (it.t === 'a') return arcPoints(it.cx, it.cy, it.r, it.a0, it.da, segLen);
   return [];
 }
 
+function inPoly4(x, y, c) {
+  let inside = false;
+  for (let i = 0, j = 3; i < 4; j = i++) {
+    const [xi, yi] = c[i], [xj, yj] = c[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+export function hitText(it, x, y) { return it.t === 'x' && inPoly4(x, y, textCorners(it)); }
+
 export function hit(it, x, y, r) {
+  if (it.t === 'x') return hitText(it, x, y);
   const rr = r + it.w / 2;
   if (it.t === 's') {
     const p = it.pts;
     if (p.length === 2) return dist(x, y, p[0], p[1]) <= rr;
     for (let i = 2; i < p.length; i += 2) if (distToSeg(x, y, p[i - 2], p[i - 1], p[i], p[i + 1]) <= rr) return true;
+    if (it.z && p.length >= 6 && distToSeg(x, y, p[p.length - 2], p[p.length - 1], p[0], p[1]) <= rr) return true;
     return false;
   }
   if (it.t === 'c') return Math.abs(dist(x, y, it.cx, it.cy) - it.r) <= rr;
@@ -151,7 +218,7 @@ const withProps = (it, props) => Object.assign({}, it, props);
 
 // Teilweises Radieren: gibt null zurück, wenn nichts getroffen wurde, sonst Ersatzliste.
 export function eraseFrom(it, x, y, r, segLen) {
-  if (it.t === 'k') return null;
+  if (it.t === 'k' || it.t === 'x') return null;
   if (!hit(it, x, y, r)) return null;
   const p = toPolyline(it, segLen);
   // Verdichten, damit auch lange Segmente sauber geteilt werden
@@ -175,7 +242,7 @@ export function eraseFrom(it, x, y, r, segLen) {
     } else cur.push(dense[i], dense[i + 1]);
   }
   if (cur.length >= 4) parts.push(cur);
-  return parts.map((pts) => ({ t: 's', pts, w: it.w, c: it.c, k: it.k }));
+  return parts.map((pts) => ({ t: 's', pts, w: it.w, c: it.c, k: it.k, ...(it.p || it.z || it.t !== 's' ? { p: 1 } : {}) }));
 }
 
 export function translateItem(it, dx, dy) {
@@ -185,7 +252,7 @@ export function translateItem(it, dx, dy) {
     return withProps(it, { pts });
   }
   if (it.t === 'c' || it.t === 'a') return withProps(it, { cx: it.cx + dx, cy: it.cy + dy });
-  if (it.t === 'k') return withProps(it, { x: it.x + dx, y: it.y + dy });
+  if (it.t === 'k' || it.t === 'x') return withProps(it, { x: it.x + dx, y: it.y + dy });
   return it;
 }
 
@@ -199,12 +266,22 @@ export function scaleItem(it, ox, oy, f) {
   }
   if (it.t === 'c' || it.t === 'a') return withProps(it, { cx: sx(it.cx), cy: sy(it.cy), r: it.r * f });
   if (it.t === 'k') return withProps(it, { x: sx(it.x), y: sy(it.y), s: it.s * f });
+  if (it.t === 'x') return withProps(it, { x: sx(it.x), y: sy(it.y), fs: it.fs * f });
   return it;
 }
 
 export function restyle(it, props) {
   if (it.t === 'k') return it;
-  return withProps(it, props);
+  const p = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (it.t === 'x' && k !== 'c') continue;
+    if ((k === 'f' || k === 'fa') && !canFill(it)) continue;
+    p[k] = v;
+  }
+  if (!Object.keys(p).length) return it;
+  const out = withProps(it, p);
+  if (out.f == null) { delete out.f; delete out.fa; }
+  return out;
 }
 
 // Schneidet Objekt auf Rechteck [x0,y0,x1,y1] zu (für "Bereich kopieren").
@@ -222,10 +299,11 @@ export function clipItemToRect(it, R, segLen) {
     }];
   }
   const b = bbox(it);
+  if (it.t === 'x') { const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2; return cx >= R[0] && cx <= R[2] && cy >= R[1] && cy <= R[3] ? [it] : []; }
   if (b[0] >= R[0] && b[1] >= R[1] && b[2] <= R[2] && b[3] <= R[3]) return [it];
   if (b[2] < R[0] || b[0] > R[2] || b[3] < R[1] || b[1] > R[3]) return [];
   const p = toPolyline(it, segLen);
-  return clipPolyline(p, R[0], R[1], R[2], R[3]).map((pts) => ({ t: 's', pts, w: it.w, c: it.c, k: it.k }));
+  return clipPolyline(p, R[0], R[1], R[2], R[3]).map((pts) => ({ t: 's', pts, w: it.w, c: it.c, k: it.k, ...(it.p || it.z || it.t !== 's' ? { p: 1 } : {}) }));
 }
 
 // Kompakte Serialisierung (3 Nachkommastellen)

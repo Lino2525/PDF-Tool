@@ -109,40 +109,179 @@ export function sweepAngle(pts, cx, cy) {
   return total;
 }
 
-// Formerkennung: gibt {kind:'line'|'circle'|'arc', ...} oder null zurück.
-// tolPx = Toleranz in Seiteneinheiten, die ungefähr ein paar Bildschirmpixeln entspricht.
-export function recognize(pts, tol) {
+// Zitter-Cluster am Ende (Stift wird gehalten) und am Anfang (Aufsetzen) entfernen
+function trimEnds(pts, rEnd, rStart) {
+  let n = pts.length / 2;
+  if (n < 3) return pts;
+  const lx = pts[pts.length - 2], ly = pts[pts.length - 1];
+  let k = n - 1;
+  while (k > 0 && dist(pts[(k - 1) * 2], pts[(k - 1) * 2 + 1], lx, ly) < rEnd) k--;
+  let out = pts.slice(0, k * 2);
+  out.push(lx, ly);
+  n = out.length / 2;
+  const fx = out[0], fy = out[1];
+  let j = 0;
+  while (j < n - 2 && dist(out[(j + 1) * 2], out[(j + 1) * 2 + 1], fx, fy) < rStart) j++;
+  if (j > 0) out = [fx, fy, ...out.slice((j + 1) * 2)];
+  return out.length >= 4 ? out : pts;
+}
+
+// Gleichmäßig neu abtasten (für faire Kreis-/Polygonprüfung)
+function resample(pts, count) {
+  const L = pathLength(pts);
+  if (L <= 0) return pts.slice();
+  const step = L / (count - 1);
+  const out = [pts[0], pts[1]];
+  let acc = 0;
+  for (let i = 2; i < pts.length; i += 2) {
+    let ax = pts[i - 2], ay = pts[i - 1];
+    const bx = pts[i], by = pts[i + 1];
+    let seg = dist(ax, ay, bx, by);
+    while (acc + seg >= step && seg > 0) {
+      const t = (step - acc) / seg;
+      ax = ax + (bx - ax) * t; ay = ay + (by - ay) * t;
+      out.push(ax, ay);
+      seg = dist(ax, ay, bx, by);
+      acc = 0;
+    }
+    acc += seg;
+  }
+  if (out.length / 2 < count) out.push(pts[pts.length - 2], pts[pts.length - 1]);
+  return out;
+}
+
+function turnAt(V, i, closed) {
+  const n = V.length;
+  const a = V[(i - 1 + n) % n], b = V[i], c = V[(i + 1) % n];
+  if (!closed && (i === 0 || i === n - 1)) return Math.PI;
+  const a1 = Math.atan2(b[1] - a[1], b[0] - a[0]), a2 = Math.atan2(c[1] - b[1], c[0] - b[0]);
+  let d = Math.abs(a2 - a1);
+  if (d > Math.PI) d = 2 * Math.PI - d;
+  return d;
+}
+
+function distToPoly(px, py, V, closed) {
+  let best = Infinity;
+  const n = V.length, m = closed ? n : n - 1;
+  for (let i = 0; i < m; i++) {
+    const a = V[i], b = V[(i + 1) % n];
+    best = Math.min(best, distToSeg(px, py, a[0], a[1], b[0], b[1]));
+  }
+  return best;
+}
+
+// Viereck mit annähernd rechten Winkeln -> exaktes Rechteck
+function squareRect(V) {
+  let sx = 0, sy = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = V[i], b = V[(i + 1) % 4];
+    const th = Math.atan2(b[1] - a[1], b[0] - a[0]);
+    const len = dist(a[0], a[1], b[0], b[1]);
+    sx += Math.cos(4 * th) * len; sy += Math.sin(4 * th) * len;
+  }
+  let phi = Math.atan2(sy, sx) / 4;
+  if (Math.abs(phi) < (7 * Math.PI) / 180) phi = 0;
+  const c = Math.cos(phi), s = Math.sin(phi);
+  const R = V.map(([x, y]) => [x * c + y * s, -x * s + y * c]);
+  const xs = R.map((p) => p[0]).sort((a, b) => a - b), ys = R.map((p) => p[1]).sort((a, b) => a - b);
+  const l = (xs[0] + xs[1]) / 2, r = (xs[2] + xs[3]) / 2, t = (ys[0] + ys[1]) / 2, b = (ys[2] + ys[3]) / 2;
+  const corners = [[l, t], [r, t], [r, b], [l, b]].map(([x, y]) => [x * c - y * s, x * s + y * c]);
+  return { corners, w: r - l, h: b - t, axis: phi === 0 };
+}
+
+function polyFit(pts, closed, D, tol) {
+  const eps = Math.max(tol * 2, 0.045 * D);
+  let V = [];
+  const sp = simplify(pts, eps);
+  for (let i = 0; i < sp.length; i += 2) V.push([sp[i], sp[i + 1]]);
+  if (closed && V.length > 2) V.pop(); // Endpunkt = Startpunkt
+  // kurze Kanten zusammenführen
+  let changed = true;
+  while (changed && V.length > 2) {
+    changed = false;
+    const n = V.length, m = closed ? n : n - 1;
+    for (let i = 0; i < m; i++) {
+      const a = V[i], b = V[(i + 1) % n];
+      if (dist(a[0], a[1], b[0], b[1]) < 0.09 * D) {
+        if (!closed && i === 0) V.splice(1, 1);
+        else if (!closed && i + 1 === n - 1) V.splice(i, 1);
+        else { V[i] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; V.splice((i + 1) % n, 1); }
+        changed = true; break;
+      }
+    }
+  }
+  // fast gerade Ecken entfernen
+  const minTurn = (28 * Math.PI) / 180;
+  for (;;) {
+    let mi = -1, mt = Infinity;
+    for (let i = 0; i < V.length; i++) { const t = turnAt(V, i, closed); if (t < mt) { mt = t; mi = i; } }
+    if (mi < 0 || mt >= minTurn || V.length <= (closed ? 3 : 2)) break;
+    V.splice(mi, 1);
+  }
+  const n = V.length;
+  if (closed ? (n < 3 || n > 6) : (n < 3 || n > 6)) return null;
+  // Passt das Polygon zum gezeichneten Strich?
+  const rs = resample(pts, 80);
+  const maxDev = Math.max(0.075 * D, tol * 2);
+  for (let i = 0; i < rs.length; i += 2) if (distToPoly(rs[i], rs[i + 1], V, closed) > maxDev) return null;
+  if (closed && n === 4) {
+    let ok = true;
+    for (let i = 0; i < 4; i++) { const t = turnAt(V, i, true); if (Math.abs(t - Math.PI / 2) > (22 * Math.PI) / 180) ok = false; }
+    if (ok) {
+      const r = squareRect(V);
+      return { kind: 'poly', closed: true, rect: r, V: r.corners };
+    }
+  }
+  return { kind: 'poly', closed, V };
+}
+
+// Formerkennung: {kind:'line'|'circle'|'arc'|'poly', ...} oder null.
+// tol = Seiteneinheiten, die ungefähr 3 Bildschirmpixeln entsprechen.
+export function recognize(raw, tol) {
+  if (raw.length < 6) return null;
+  let pts = trimEnds(raw, tol * 2.5, tol * 1.5);
+  pts = simplify(pts, tol * 0.35); // Zittern entfernen
   const n = pts.length / 2;
-  if (n < 3) return null;
+  if (n < 2) return null;
+  let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+  for (let i = 0; i < pts.length; i += 2) {
+    bx0 = Math.min(bx0, pts[i]); bx1 = Math.max(bx1, pts[i]);
+    by0 = Math.min(by0, pts[i + 1]); by1 = Math.max(by1, pts[i + 1]);
+  }
+  const D = Math.hypot(bx1 - bx0, by1 - by0);
   const x0 = pts[0], y0 = pts[1], x1 = pts[pts.length - 2], y1 = pts[pts.length - 1];
   const chord = dist(x0, y0, x1, y1);
   const P = pathLength(pts);
-  if (P < tol * 3) return null;
+  if (P < tol * 4) return null;
+  const closed = chord < Math.max(0.2 * D, tol * 3) && P > 2.5 * chord;
 
-  // Linie
-  if (chord > tol * 2) {
+  // 1) Gerade Linie
+  if (!closed && chord > tol * 3) {
     let maxD = 0;
-    for (let i = 0; i < n; i++) maxD = Math.max(maxD, distToSeg(pts[i * 2], pts[i * 2 + 1], x0, y0, x1, y1));
-    if (maxD < Math.max(0.07 * chord, tol) && P / chord < 1.2) {
-      return { kind: 'line', x0, y0, x1, y1 };
-    }
+    for (let i = 0; i < pts.length; i += 2) maxD = Math.max(maxD, distToSeg(pts[i], pts[i + 1], x0, y0, x1, y1));
+    const Ps = pathLength(simplify(pts, tol));
+    if (maxD < Math.max(0.06 * chord, tol * 1.5) && Ps / chord < 1.3) return { kind: 'line', x0, y0, x1, y1 };
   }
 
-  // Kreis / Bogen
-  const c = fitCircle(pts);
-  if (c && c.r > tol && c.r < 1e5) {
-    const rel = c.rms / c.r;
-    const sw = sweepAngle(pts, c.cx, c.cy);
-    const abs = Math.abs(sw);
-    if (rel < 0.14 && abs > Math.PI * 1.65) {
-      return { kind: 'circle', cx: c.cx, cy: c.cy, r: c.r };
-    }
-    if (rel < 0.09 && abs > Math.PI / 7 && abs <= Math.PI * 1.65) {
-      // Bogen durch Start- und Endpunkt auf dem gefitteten Kreis
-      const a0 = Math.atan2(y0 - c.cy, x0 - c.cx);
-      return { kind: 'arc', cx: c.cx, cy: c.cy, r: c.r, a0, da: sw };
-    }
+  const rs = resample(pts, 64);
+  const c = fitCircle(rs);
+  const good = c && c.r > tol && c.r < 1e5;
+  const rel = good ? c.rms / c.r : 1;
+  const sw = good ? sweepAngle(rs, c.cx, c.cy) : 0;
+  const abs = Math.abs(sw);
+
+  // 2) Sauberer Kreis
+  if (good && abs > Math.PI * 1.65 && rel < 0.075) return { kind: 'circle', cx: c.cx, cy: c.cy, r: c.r };
+  // 3) Geschlossenes Polygon (Rechteck, Dreieck, …)
+  if (closed) { const pf = polyFit(pts, true, D, tol); if (pf) return pf; }
+  // 4) Grober Kreis
+  if (good && abs > Math.PI * 1.65 && rel < 0.14) return { kind: 'circle', cx: c.cx, cy: c.cy, r: c.r };
+  // 5) Bogen
+  if (good && !closed && rel < 0.09 && abs > Math.PI / 7 && abs <= Math.PI * 1.65) {
+    return { kind: 'arc', cx: c.cx, cy: c.cy, r: c.r, a0: Math.atan2(y0 - c.cy, x0 - c.cx), da: sw };
   }
+  // 6) Offener Linienzug (z. B. L-Form)
+  if (!closed) { const pf = polyFit(pts, false, D, tol); if (pf) return pf; }
   return null;
 }
 

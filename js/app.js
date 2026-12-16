@@ -4,7 +4,7 @@ import {
   mul, inv, apply, translate, dist, simplify, recognize, pointInPoly, mm2pt, pt2mm, PT_PER_MM, round3,
 } from './geom.js';
 import {
-  strokeItem, bbox, samplePoints, hit, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, serialize,
+  strokeItem, bbox, samplePoints, hit, hitText, eraseFrom, translateItem, scaleItem, restyle, clipItemToRect, serialize,
 } from './items.js';
 import { exportPdf, blankPdf, ATTACH_DATA, ATTACH_ORIGINAL } from './exporter.js';
 import { idbGet, idbPut, idbDel, lsGet, lsSet, requestPersist } from './store.js';
@@ -774,10 +774,15 @@ function snapAngle(x0, y0, x1, y1) {
 function penPreviewItem(d) {
   const sl = d.slot;
   const base = { w: sl.w, c: sl.c, k: sl.k };
+  const fill = sl.fill ? { f: sl.fill, fa: sl.fa == null ? 1 : sl.fa } : {};
   if (d.shape) {
     const s = d.shape;
     if (s.kind === 'line') return { t: 's', pts: [s.x0, s.y0, s.x1, s.y1], ...base };
-    if (s.kind === 'circle') return { t: 'c', cx: s.cx, cy: s.cy, r: s.r, ...base };
+    if (s.kind === 'circle') return { t: 'c', cx: s.cx, cy: s.cy, r: s.r, ...base, ...fill };
+    if (s.kind === 'poly') {
+      const pts = s.V.flat().map(round3);
+      return s.closed ? { t: 's', pts, z: 1, p: 1, ...base, ...fill } : { t: 's', pts, p: 1, ...base };
+    }
     if (s.kind === 'arc') return { t: 'a', cx: s.cx, cy: s.cy, r: s.r, a0: s.a0, da: s.da, ...base };
   }
   if (d.pts.length < 2) return null;
@@ -792,6 +797,10 @@ function shapeLabel(s) {
     return `${fmt(L)} mm · ${fmt(a)}°`;
   }
   if (s.kind === 'circle') return `Ø ${fmt(pt2mm(s.r * 2))} mm`;
+  if (s.kind === 'poly') {
+    if (s.rect) return `${fmt(pt2mm(s.rect.w))} × ${fmt(pt2mm(s.rect.h))} mm`;
+    return s.closed ? `${s.V.length}-Eck` : `Linienzug`;
+  }
   if (s.kind === 'arc') return `R ${fmt(pt2mm(s.r))} mm · ${fmt(Math.abs(s.da) * 180 / Math.PI)}°`;
   return '';
 }
@@ -843,6 +852,19 @@ function onHold() {
     [r.cx, r.cy] = gridSnapPt(r.cx, r.cy);
   } else if (r.kind === 'arc') {
     r.lastA = Math.atan2(d.pts[d.pts.length - 1] - r.cy, d.pts[d.pts.length - 2] - r.cx);
+  } else if (r.kind === 'poly') {
+    if (r.rect) {
+      if (r.rect.axis && S.settings.grid && S.settings.gridSnap) {
+        const [a, b] = [gridSnapPt(...r.V[0]), gridSnapPt(...r.V[2])];
+        r.V = [[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]];
+        r.rect = { ...r.rect, w: Math.abs(b[0] - a[0]), h: Math.abs(b[1] - a[1]) };
+      }
+    } else {
+      // Kanten auf 15°-Raster einrasten (wo nah dran), Ecken ggf. ans Raster
+      const V = [gridSnapPt(...r.V[0])];
+      for (let i = 1; i < r.V.length; i++) V.push(gridSnapPt(...snapAngle(V[i - 1][0], V[i - 1][1], r.V[i][0], r.V[i][1])));
+      r.V = V;
+    }
   }
   d.shape = r;
   d.labelText = shapeLabel(r);
@@ -852,6 +874,7 @@ function onHold() {
 
 function updateShape(lx, ly) {
   const d = drag, s = d.shape;
+  if (s.kind === 'poly') return;
   if (s.kind === 'line') {
     [s.x1, s.y1] = gridSnapPt(...snapAngle(s.x0, s.y0, lx, ly));
   } else if (s.kind === 'circle') {
@@ -881,6 +904,35 @@ function endPen(d) {
     it = { t: 's', pts: pts.map(round3), w: d.slot.w, c: d.slot.c, k: d.slot.k };
   }
   if (it) addItem(d.p, it);
+}
+
+// Text
+function startText(e, sx, sy, slot) {
+  const [dx, dy] = screenToDoc(sx, sy);
+  const p = pageFor(dx, dy);
+  const [ox, oy] = pageOff(p);
+  drag = { type: 'text', id: e.pointerId, ptype: e.pointerType, p, lx: dx - ox, ly: dy - oy, sx0: sx, sy0: sy, sx, sy, slot };
+}
+async function endText(d) {
+  if (dist(d.sx0, d.sy0, d.sx, d.sy) > 12) return;
+  const list = S.ann[d.p];
+  let existing = null;
+  for (let i = list.length - 1; i >= 0; i--) if (hitText(list[i], d.lx, d.ly)) { existing = list[i]; break; }
+  const sl = d.slot;
+  const res = await ui.textDialog(existing
+    ? { text: existing.text, fs: existing.fs, r: existing.r || 0, c: existing.c, edit: true }
+    : { text: '', fs: sl.fs || mm2pt(3.5) / 0.718, r: 0, c: sl.c || '#000000', edit: false });
+  if (!res) return;
+  if (existing) {
+    pushUndo();
+    const cur = S.ann[d.p];
+    if (res.del || !res.text.trim()) S.ann[d.p] = cur.filter((it) => it !== existing);
+    else S.ann[d.p] = cur.map((it) => (it === existing ? { ...existing, text: res.text, fs: res.fs, r: res.r, c: res.c } : it));
+    changed();
+  } else if (res.text.trim()) {
+    addItem(d.p, { t: 'x', x: round3(d.lx), y: round3(d.ly), fs: res.fs, c: res.c, r: res.r, text: res.text });
+  }
+  ui.rememberText(res);
 }
 
 // Radierer
@@ -983,7 +1035,7 @@ function moveArea(sx, sy) {
 
 function startAction(e, sx, sy) {
   if (!S.doc) return;
-  ui.closePopovers();
+  if (ui.popOpen()) { ui.closePopovers(); return; } // Antippen schließt nur das Menü
   const slot = ui.activeSlot();
   // Auswahl hat Vorrang
   const sh = selHitTest(sx, sy);
@@ -994,6 +1046,7 @@ function startAction(e, sx, sy) {
   else if (slot.type === 'eraser') startErase(e, sx, sy, slot);
   else if (slot.type === 'lasso') startLasso(e, sx, sy);
   else if (slot.type === 'area') startArea(e, sx, sy);
+  else if (slot.type === 'text') startText(e, sx, sy, slot);
   invalidate('live');
 }
 
@@ -1013,6 +1066,7 @@ function moveAction(sx, sy, e) {
     if (dist(p[p.length - 2], p[p.length - 1], dx, dy) > pxToPage(2)) p.push(dx, dy);
   } else if (d.type === 'seldrag') moveSelDrag(sx, sy);
   else if (d.type === 'area') moveArea(sx, sy);
+  else if (d.type === 'text') { d.sx = sx; d.sy = sy; }
   invalidate('live');
   if (d.type === 'seldrag') invalidate('ink');
 }
@@ -1023,6 +1077,7 @@ function endAction() {
   if (d.type === 'seldrag') { endSelDrag(); invalidate('live'); return; }
   drag = null;
   if (d.type === 'pen') endPen(d);
+  else if (d.type === 'text') endText(d);
   else if (d.type === 'erase') { if (d.changed) changed(); }
   else if (d.type === 'lasso') { if (d.pts.length >= 6) selectInPolygon(d.pts); }
   else if (d.type === 'area') {
